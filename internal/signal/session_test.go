@@ -1,0 +1,339 @@
+package signal
+
+import (
+	"context"
+	"database/sql"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/pill-tech/pill-signal/internal/fault"
+	"github.com/pill-tech/pill-signal/internal/signaltest"
+	"github.com/pill-tech/pill-signal/internal/store"
+)
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+// words lists every message in the store, oldest first.
+func words(t *testing.T, st *store.Store) string {
+	t.Helper()
+	page, err := st.List(t.Context(), store.ListOptions{Asc: true, Limit: 100})
+	check(t, err)
+	var out []string
+	for _, m := range page.Messages {
+		if m.Text != nil {
+			out = append(out, *m.Text)
+		}
+	}
+	return strings.Join(out, "|")
+}
+
+// count asks the store's database something this package's own code need not.
+func count(t *testing.T, st *store.Store, query string) (n int) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(st.Dir(), "signal.db")+"?_busy_timeout=5000&_query_only=on")
+	check(t, err)
+	defer func() { _ = db.Close() }()
+	check(t, db.QueryRow(query).Scan(&n))
+	return n
+}
+
+func timed(text string) *store.NewMessage {
+	now := time.Now().UnixMilli()
+	return &store.NewMessage{ChatID: uuid.NewString(), Sender: uuid.NewString(), SentAt: now, ReceivedAt: now, Text: text, ExpiresIn: 86400}
+}
+
+func TestCloseWaitsForWhoeverWrites(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	worker, handler := make(chan struct{}), make(chan struct{})
+	s.run(t.Context(), func(context.Context) { <-worker })
+	if !s.storing.enter() {
+		t.Fatal("the door is shut")
+	}
+	go func() {
+		<-handler
+		s.storing.leave()
+	}()
+	closed := make(chan bool, 1)
+	go func() { closed <- s.Close(20 * time.Second) }()
+	open := func(when string) {
+		t.Helper()
+		select {
+		case <-closed:
+			t.Fatalf("closed %s", when)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	open("with a worker and a handler busy")
+	close(worker)
+	open("with a handler busy")
+	close(handler)
+	if !<-closed {
+		t.Error("says something was left")
+	}
+
+	// From here on nothing is taken, and so nothing acknowledged.
+	ann := uuid.New()
+	if s.handle(&events.ChatEvent{
+		Info:  events.MessageInfo{Sender: ann, ChatID: ann.String()},
+		Event: &signalpb.DataMessage{Timestamp: proto.Uint64(uint64(time.Now().UnixMilli())), Body: proto.String("late")},
+	}) {
+		t.Error("took a message after it was closed")
+	}
+	s.keep("test", func(context.Context) error {
+		t.Error("wrote after it was closed")
+		return nil
+	})
+}
+
+func TestCloseGivesUp(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	stuck := make(chan struct{})
+	defer close(stuck)
+	s.run(t.Context(), func(context.Context) { <-stuck })
+	s.storing.enter()
+	began := time.Now()
+	if s.Close(300 * time.Millisecond) {
+		t.Error("says all ended")
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+// TestRevokeComesAfterTheLastWrite: a timed message being stored just as the
+// device is dropped would otherwise be stored after the others were removed.
+func TestRevokeComesAfterTheLastWrite(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	began := make(chan struct{})
+	s.run(t.Context(), func(ctx context.Context) {
+		s.keep("test", func(ctx context.Context) error {
+			close(began)
+			time.Sleep(300 * time.Millisecond)
+			_, err := s.Store.AddMessage(ctx, timed("too late"))
+			return err
+		})
+	})
+	<-began
+	check(t, s.Revoke(t.Context()))
+	if got := words(t, s.Store); got != "" {
+		t.Errorf("left %q", got)
+	}
+	if !store.Revoked(s.Store.Dir()) {
+		t.Error("no marker")
+	}
+	if n := count(t, s.Store, "SELECT (SELECT COUNT(*) FROM signalmeow_pre_keys)+(SELECT COUNT(*) FROM signalmeow_kyber_pre_keys)"); n != 0 {
+		t.Errorf("%d keys left", n)
+	}
+}
+
+func TestSyncEndsWithNothingRunning(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(time.Second, cancel)
+	check(t, s.Sync(ctx, SyncOptions{Follow: true, History: func(int) {}}))
+	if !s.Close(0) {
+		t.Error("something was still running")
+	}
+	if s.storing.enter() {
+		t.Error("the door is open")
+	}
+}
+
+// TestARevocationCutShort: whoever lost the credentials ended before it
+// cleared the rest. The next to open the store does.
+func TestARevocationCutShort(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	_, err := s.Store.AddMessage(t.Context(), timed("timed"))
+	check(t, err)
+	check(t, s.Client.Store.ClearPassword(t.Context()))
+	for range 2 {
+		if _, err = Open(t.Context(), s.Store, zerolog.Nop()); fault.Of(err).Code != fault.SessionRevoked {
+			t.Fatalf("%v", err)
+		}
+		if words(t, s.Store) != "" || !store.Revoked(s.Store.Dir()) || count(t, s.Store, "SELECT COUNT(*) FROM signalmeow_device WHERE length(aci_identity_key_pair)>0") != 0 {
+			t.Error("the store was left as it was")
+		}
+	}
+}
+
+func TestADeletionThatNamesNoNumber(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	for _, phone := range []string{"", "+", "none", "+1", "0", "@ann.42", uuid.NewString()} {
+		evt := &events.DeleteForMe{SyncMessage_DeleteForMe: &signalpb.SyncMessage_DeleteForMe{
+			MessageDeletes: []*signalpb.SyncMessage_DeleteForMe_MessageDeletes{{Messages: []*signalpb.AddressableMessage{
+				{Author: &signalpb.AddressableMessage_AuthorE164{AuthorE164: phone}, SentTimestamp: proto.Uint64(5)},
+			}}},
+			ConversationDeletes: []*signalpb.SyncMessage_DeleteForMe_ConversationDelete{{
+				Conversation: &signalpb.ConversationIdentifier{Identifier: &signalpb.ConversationIdentifier_ThreadE164{ThreadE164: phone}},
+			}},
+		}}
+		if !s.handle(evt) || s.Err() != nil {
+			t.Fatalf("%q ended the session: %v", phone, s.Err())
+		}
+	}
+}
+
+func TestAReactionFromAnotherChat(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	self, ann, eve := s.Client.Store.ACI, uuid.New(), uuid.New()
+	at := uint64(time.Now().UnixMilli())
+	in := func(sender, chat uuid.UUID, dm *signalpb.DataMessage) {
+		t.Helper()
+		if !s.handle(&events.ChatEvent{Info: events.MessageInfo{Sender: sender, ChatID: chat.String(), ServerTimestamp: at}, Event: dm}) {
+			t.Fatal(s.Err())
+		}
+	}
+	react := func(emoji string) *signalpb.DataMessage {
+		return &signalpb.DataMessage{Timestamp: proto.Uint64(at + 1), Reaction: &signalpb.DataMessage_Reaction{
+			Emoji: &emoji, TargetAuthorAciBinary: self[:], TargetSentTimestamp: &at,
+		}}
+	}
+	in(self, ann, &signalpb.DataMessage{Timestamp: &at, Body: proto.String("to Ann")})
+	in(eve, eve, react("!"))
+	in(ann, ann, react("+"))
+	page, err := s.Store.List(t.Context(), store.ListOptions{Limit: 10})
+	check(t, err)
+	if r := page.Messages[0].Reactions; len(r) != 1 || r[0].Emoji != "+" {
+		t.Errorf("%+v", r)
+	}
+}
+
+func item(at uint64, body string) *backuppb.Frame {
+	return &backuppb.Frame{Item: &backuppb.Frame_ChatItem{ChatItem: &backuppb.ChatItem{
+		ChatId: 10, AuthorId: 2, DateSent: at,
+		Item: &backuppb.ChatItem_StandardMessage{StandardMessage: &backuppb.StandardMessage{Text: &backuppb.Text{Body: body}}},
+	}}}
+}
+
+// history is one chat with one person.
+func history(with uuid.UUID, items ...*backuppb.Frame) []*backuppb.Frame {
+	return append([]*backuppb.Frame{
+		{Item: &backuppb.Frame_Recipient{Recipient: &backuppb.Recipient{Id: 1, Destination: &backuppb.Recipient_Self{Self: &backuppb.Self{}}}}},
+		{Item: &backuppb.Frame_Recipient{Recipient: &backuppb.Recipient{Id: 2, Destination: &backuppb.Recipient_Contact{Contact: &backuppb.Contact{Aci: with[:]}}}}},
+		{Item: &backuppb.Frame_Chat{Chat: &backuppb.Chat{Id: 10, RecipientId: 2}}},
+	}, items...)
+}
+
+// linkedWith links a store whose phone offers this.
+func linkedWith(t *testing.T, srv *signaltest.Server, offer signaltest.Offer) *Session {
+	t.Helper()
+	st := openStore(t)
+	check(t, Link(t.Context(), st, zerolog.Nop(), LinkOptions{
+		DeviceName: "test", Timeout: 20 * time.Second, Phase: func(string) {},
+		Code: func(address string) { go scan(t, srv, address, offer) },
+	}))
+	s, err := Open(t.Context(), st, zerolog.Nop())
+	check(t, err)
+	return s
+}
+
+// TestChangesBeforeTheHistoryIsIn: the archive is spoiled at first, so it is
+// also tried again while the sync runs on.
+func TestChangesBeforeTheHistoryIsIn(t *testing.T) {
+	was := historyRetry
+	historyRetry = 100 * time.Millisecond
+	defer func() { historyRetry = was }()
+	srv := signaltest.New(t)
+	alice := srv.NewAccount("+15550100", "")
+	bob := srv.NewPeer(srv.NewAccount("", ""))
+	at := uint64(time.Now().Add(-time.Minute).UnixMilli())
+	key := "archive-" + alice.ACI.String()
+	srv.Tamper(key)
+	s := linkedWith(t, srv, signaltest.Offer{Account: alice, History: history(bob.Account.ACI,
+		item(at, "deleted by its sender"), item(at+1, "before the edit"), item(at+2, "deleted for me"), item(at+3, "untouched"))})
+	tablet := srv.NewPeer(alice)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Sync(ctx, SyncOptions{Follow: true, History: func(int) {}}) }()
+
+	bob.Send(alice.ACI, &signalpb.DataMessage{Delete: &signalpb.DataMessage_Delete{TargetSentTimestamp: &at}})
+	bob.Edit(alice.ACI, at+1, &signalpb.DataMessage{Body: proto.String("after the edit")})
+	tablet.SendSync(&signalpb.SyncMessage{Content: &signalpb.SyncMessage_DeleteForMe_{DeleteForMe: &signalpb.SyncMessage_DeleteForMe{
+		MessageDeletes: []*signalpb.SyncMessage_DeleteForMe_MessageDeletes{{Messages: []*signalpb.AddressableMessage{{
+			Author: &signalpb.AddressableMessage_AuthorServiceIdBinary{AuthorServiceIdBinary: bob.Account.ACI[:]}, SentTimestamp: proto.Uint64(at + 2),
+		}}}},
+	}}})
+	eventually(t, "the changes are kept", func() bool { return count(t, s.Store, "SELECT COUNT(*) FROM held_changes") == 3 })
+	if got := words(t, s.Store); got != "" {
+		t.Fatalf("the spoiled history gave %q", got)
+	}
+	srv.Untamper(key)
+	eventually(t, "the history is in", func() bool { return words(t, s.Store) != "" })
+	if got := words(t, s.Store); got != "after the edit|untouched" {
+		t.Errorf("got %q", got)
+	}
+	acc, err := s.Store.Account(t.Context())
+	check(t, err)
+	if acc.History != store.HistoryDone || count(t, s.Store, "SELECT COUNT(*) FROM held_changes") != 0 {
+		t.Errorf("history is %s", acc.History)
+	}
+	cancel()
+	check(t, <-done)
+}
+
+func TestMostCountsFromTheHistorysEnd(t *testing.T) {
+	srv := signaltest.New(t)
+	alice, ann := srv.NewAccount("+15550100", ""), uuid.New()
+	s := linkedWith(t, srv, signaltest.Offer{Account: alice, History: history(ann, item(uint64(time.Now().UnixMilli()), "hello"))})
+	srv.DelayHistory(2500 * time.Millisecond)
+	done := make(chan error, 1)
+	// Never idle for long enough, so only Most can end it.
+	go func() {
+		done <- s.Sync(t.Context(), SyncOptions{Idle: time.Hour, Most: 2 * time.Second, History: func(int) {}})
+	}()
+	select {
+	case err := <-done:
+		check(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("a history slower than Most left it without an end")
+	}
+	if got := words(t, s.Store); got != "hello" {
+		t.Errorf("the history was cut short: %q", got)
+	}
+}
+
+func TestRelinkIsOnlyForWhoLinks(t *testing.T) {
+	srv := signaltest.New(t)
+	alice := srv.NewAccount("+15550100", "")
+	s := linkedWith(t, srv, signaltest.Offer{Account: alice, HistoryError: "RELINK_REQUESTED"})
+	check(t, s.Sync(t.Context(), SyncOptions{Idle: 100 * time.Millisecond, Most: 10 * time.Second, History: func(int) {}}))
+	acc, err := s.Store.Account(t.Context())
+	check(t, err)
+	if srv.Devices(alice) != 1 || acc == nil || !acc.Usable || acc.History != store.HistoryFailed {
+		t.Errorf("%d devices, %+v", srv.Devices(alice), acc)
+	}
+}
+
+func TestASendCalledOffIsNotSent(t *testing.T) {
+	f := &flight{}
+	if !f.callOff() || f.begin() || f.begun() {
+		t.Error("one called off was begun")
+	}
+	if f = (&flight{}); !f.begin() || f.callOff() || !f.begun() {
+		t.Error("one begun was called off")
+	}
+}

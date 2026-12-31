@@ -17,7 +17,7 @@ const (
 	// history import is one transaction, and messages come in meanwhile.
 	holderBusy  = 15 * time.Minute
 	connectWait = 30 * time.Second
-	stopWait    = 2 * time.Second
+	closeWait   = 10 * time.Second
 )
 
 // holder runs fn with the store's lock held and the store open to write.
@@ -87,7 +87,7 @@ func (a *app) auth() error {
 		// The names in the phone's own address book come only when asked for.
 		s.Client.SyncContactsOnConnect = fresh
 		err = s.Sync(a.ctx, signal.SyncOptions{
-			Idle: idle, Most: 2 * time.Minute,
+			Idle: idle, Most: 2 * time.Minute, Linking: true,
 			History: func(n int) {
 				if n == 0 {
 					a.phase(signal.PhaseTransferring)
@@ -192,9 +192,10 @@ func (a *app) unlink(st *store.Store) error {
 	if err != nil {
 		return err
 	}
-	defer s.Stop(stopWait)
+	defer s.Close(closeWait)
 	if err = s.Start(a.ctx, connectWait); fault.Is(err, fault.SessionRevoked) {
 		// Off the account already: only the keys are left to forget.
+		s.Close(closeWait)
 		return signal.Forget(a.ctx, st)
 	} else if err != nil {
 		return err

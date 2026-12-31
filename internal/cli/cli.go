@@ -256,20 +256,48 @@ func (a *app) lock() (*store.Lock, error) {
 	return store.WaitLock(a.ctx, a.dir, wait)
 }
 
-// inStore says whether a path is in the store's folder, links followed.
+// inStore says whether a path leads into the store's folder, or to one of its
+// files under another name. Folders are compared as the system knows them and
+// never by how their paths are spelled: the same one can be reached through a
+// link, in other letter case on macOS, or below /System/Volumes/Data.
 func (a *app) inStore(path string) bool {
-	real := func(p string) string {
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return r
+	home, err := os.Stat(a.dir)
+	if err != nil {
+		return false
+	}
+	// Split by hand: Dir would drop "link/.." as if link were no link.
+	dir, name := filepath.Split(path)
+	starts := []string{dir, path}
+	for i, p := range starts {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			starts[i] = real
 		}
-		return filepath.Clean(p)
 	}
-	rel, err := filepath.Rel(real(a.dir), filepath.Join(real(filepath.Dir(path)), filepath.Base(path)))
-	if err == nil && filepath.IsLocal(rel) {
-		return true
+	starts = append(starts, filepath.Join(starts[0], name))
+	for _, p := range starts {
+		for {
+			if info, err := os.Stat(p); err == nil && os.SameFile(info, home) {
+				return true
+			}
+			up := filepath.Dir(p)
+			if up == p {
+				break
+			}
+			p = up
+		}
 	}
-	rel, err = filepath.Rel(real(a.dir), real(path))
-	return err == nil && filepath.IsLocal(rel)
+	// A hard link is in no folder of the store's, and still its file.
+	file, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	entries, _ := os.ReadDir(a.dir)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && os.SameFile(info, file) {
+			return true
+		}
+	}
+	return false
 }
 
 // exists says whether there is a store at all, so asking about one makes none.

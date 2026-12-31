@@ -52,13 +52,48 @@ func (s *Session) TransferHistory(ctx context.Context, progress func(messages in
 	if err = s.Client.FetchAndProcessTransfer(ctx, meta); err != nil {
 		return fmt.Errorf("failed to bring the phone's history over: %w", err)
 	}
+	// Messages deleted since the phone packed them were in it.
+	s.Store.Unsettle()
 	s.wakeMedia()
 	return nil
 }
 
+// closeHistory settles that no history comes.
 func (s *Session) closeHistory(ctx context.Context, state string) error {
 	s.Client.Store.EphemeralBackupKey = nil
-	return errors.Join(s.Store.SetMeta(ctx, store.MetaHistory, state), s.Client.Store.DeviceStore.PutDevice(ctx, &s.Client.Store.DeviceData))
+	return s.Store.Txn(ctx, func(ctx context.Context) error {
+		return errors.Join(
+			s.Store.SetMeta(ctx, store.MetaHistory, state), s.Store.DropHeld(ctx),
+			s.Client.Store.DeviceStore.PutDevice(ctx, &s.Client.Store.DeviceData),
+		)
+	})
+}
+
+// historyRetry is the first wait before a transfer that failed is tried
+// again. Each one after is twice as long, up to historyRetryMost.
+var historyRetry = 30 * time.Second
+
+const historyRetryMost = 30 * time.Minute
+
+// bringHistory transfers the history, trying again until it is settled or
+// ctx ends. Each try's outcome goes to tried.
+func (s *Session) bringHistory(ctx context.Context, progress func(int), tried chan<- error) {
+	for wait := historyRetry; ; wait = min(2*wait, historyRetryMost) {
+		err := s.TransferHistory(ctx, progress)
+		select {
+		case tried <- err:
+		case <-ctx.Done():
+			return
+		}
+		if err == nil || fault.Is(err, fault.RelinkRequested) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
 
 // importer takes the place of signalmeow's store of transferred history: it
@@ -368,5 +403,5 @@ func archivedContact(c *backuppb.ContactAttachment) string {
 // message is in and before it is committed.
 func (im *importer) RecalculateChatCounts(ctx context.Context) error {
 	im.progress(im.messages)
-	return errors.Join(im.ClearBackup(ctx), im.s.Store.SetMeta(ctx, store.MetaHistory, store.HistoryDone))
+	return errors.Join(im.ClearBackup(ctx), im.s.Store.ApplyHeld(ctx), im.s.Store.SetMeta(ctx, store.MetaHistory, store.HistoryDone))
 }

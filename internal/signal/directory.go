@@ -147,14 +147,17 @@ func (s *Session) RefreshDirectory(ctx context.Context) {
 }
 
 func (s *Session) refreshDirectory(ctx context.Context) error {
-	if s.Client.Store.MasterKey == nil {
+	key, err := s.Store.MasterKey(ctx)
+	if err != nil {
+		return err
+	} else if len(key) == 0 {
 		// Asked for on connecting; signalmeow syncs once it comes.
 		return s.Store.MergeKnown(ctx)
 	}
 	s.Client.StorageSync(ctx)
 	// signalmeow keeps no usernames, which for an account that shares no
 	// number are all there is to find it by.
-	update, err := s.Client.FetchStorage(ctx, s.Client.Store.MasterKey, 0, nil)
+	update, err := s.Client.FetchStorage(ctx, key, 0, nil)
 	if err != nil {
 		return err
 	} else if update == nil {

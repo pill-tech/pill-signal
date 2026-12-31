@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"  // reads a picture's size
 	_ "image/jpeg" // reads a picture's size
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -76,8 +78,12 @@ const (
 
 // Check refuses a request that could never be sent, before anything connects.
 func (r *Request) Check() error {
-	if kind, _ := store.ParseIdent(r.To); kind == store.IdentUnknown {
+	switch kind, _ := store.ParseIdent(r.To); {
+	case kind == store.IdentUnknown:
 		return fault.New(fault.Usage, "--to must be an ACI, phone number, @username or group id")
+	case kind == store.IdentPhone && !strings.HasPrefix(strings.TrimSpace(r.To), "+"):
+		// Without its country code a number is someone else's in another one.
+		return fault.New(fault.Usage, "--to must start with + and the country code when it is a phone number")
 	}
 	if !utf8.ValidString(r.Text) || !utf8.ValidString(r.Emoji) {
 		return fault.New(fault.Usage, "the text is not valid UTF-8")
@@ -115,9 +121,25 @@ func (s *Session) timestamp() int64 {
 	return s.lastTS
 }
 
-// Send carries a request out. Once its message is on its way the answer
-// comes whatever ctx does; if ctx ends before Signal answers, whether it was
-// sent is not known, and the error says so.
+// flight is how far a request got. It is what tells "not sent" from "not
+// known": up to begin nothing of the message has left this machine, and once
+// it is called off nothing will.
+type flight struct{ state atomic.Int32 }
+
+const (
+	flightBegun = iota + 1
+	flightCalledOff
+)
+
+func (f *flight) begin() bool   { return f.state.CompareAndSwap(0, flightBegun) }
+func (f *flight) callOff() bool { return f.state.CompareAndSwap(0, flightCalledOff) }
+func (f *flight) begun() bool   { return f.state.Load() == flightBegun }
+
+var errCalledOff = errors.New("called off before it was sent")
+
+// Send carries a request out. If ctx ends before the message is on its way,
+// it is not sent; if after, and before Signal answers, whether it was sent is
+// not known. The error says which.
 func (s *Session) Send(ctx context.Context, r *Request) (*Sent, error) {
 	if err := r.Check(); err != nil {
 		return nil, err
@@ -127,22 +149,30 @@ func (s *Session) Send(ctx context.Context, r *Request) (*Sent, error) {
 		err  error
 	}
 	done := make(chan answer, 1)
+	f := &flight{}
+	settle := func(a answer) (*Sent, error) { return a.sent, sendFault(a.err, f.begun(), isGroup(r.To)) }
 	// signalmeow does not give up a request it wrote when its context ends.
 	go func() {
 		s.sendMu.Lock()
 		defer s.sendMu.Unlock()
-		sent, err := s.send(s.log.WithContext(ctx), r)
+		sent, err := s.send(s.log.WithContext(ctx), r, f)
 		done <- answer{sent, err}
 	}()
 	select {
 	case a := <-done:
-		return a.sent, sendFault(a.err)
+		return settle(a)
 	case <-ctx.Done():
+		if f.callOff() {
+			return nil, NotSent()
+		}
 		return nil, Unknown()
 	case <-s.over:
+		if f.callOff() {
+			return nil, s.err
+		}
 		select {
 		case a := <-done:
-			return a.sent, sendFault(a.err)
+			return settle(a)
 		case <-time.After(time.Second):
 			return nil, Unknown()
 		}
@@ -154,14 +184,35 @@ func Unknown() *fault.Fault {
 	return fault.New(fault.OutcomeUnknown, "Signal did not confirm it in time: it may have been sent, so check the chat before trying again")
 }
 
-func sendFault(err error) error {
+// NotSent is the answer when a request's time was up before it was begun.
+func NotSent() *fault.Fault {
+	return fault.New(fault.Timeout, "not sent: there was not enough time to begin")
+}
+
+func isGroup(to string) bool {
+	kind, _ := store.ParseIdent(to)
+	return kind == store.IdentGroup
+}
+
+// sendFault says what an error means for the message. Once it was begun,
+// only Signal's plain refusals mean it was not sent. signalmeow sends again
+// when an answer is lost, so any other error can follow a message that was
+// taken.
+func sendFault(err error, begun, group bool) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, signalmeow.ErrRateLimited):
-		return fault.New(fault.RateLimited, "Signal is limiting this account's messages for now: %v", err)
 	case errors.Is(err, signalmeow.ErrUnregisteredUser):
 		return fault.New(fault.NotFound, "that account is no longer on Signal")
+	case errors.Is(err, signalmeow.ErrRateLimited) && (!begun || !group):
+		// In a group it may be one member's answer, and another's was lost.
+		return fault.New(fault.RateLimited, "Signal is limiting this account's messages for now: %v", err)
+	case begun:
+		f := Unknown()
+		f.Msg += fmt.Sprintf(" (%v)", err)
+		return f
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return NotSent()
 	case errors.Is(err, store.ErrNotFound):
 		return fault.New(fault.NotFound, "%v", err)
 	}
@@ -172,13 +223,15 @@ type target struct {
 	chat    *store.Chat
 	service libsignalgo.ServiceID
 	group   *store.Group
+	flight  *flight
 }
 
-func (s *Session) send(ctx context.Context, r *Request) (*Sent, error) {
+func (s *Session) send(ctx context.Context, r *Request, f *flight) (*Sent, error) {
 	to, err := s.reach(ctx, r.To)
 	if err != nil {
 		return nil, err
 	}
+	to.flight = f
 	switch r.Op {
 	case OpText, OpFile:
 		return s.sendNew(ctx, to, r)
@@ -260,6 +313,9 @@ func (s *Session) lookUp(ctx context.Context, in string) error {
 
 // deliver hands a message to Signal and says who it was taken for.
 func (s *Session) deliver(ctx context.Context, to *target, content *signalpb.Content, sent *Sent) error {
+	if !to.flight.begin() {
+		return errCalledOff
+	}
 	if to.chat.Group {
 		res, err := s.Client.SendGroupMessage(ctx, types.GroupIdentifier(to.chat.ID), content)
 		if err != nil {
@@ -277,7 +333,8 @@ func (s *Session) deliver(ctx context.Context, to *target, content *signalpb.Con
 	res := s.Client.SendMessage(ctx, to.service, content)
 	if !res.WasSuccessful {
 		if res.Error == nil {
-			return fault.New(fault.Network, "Signal did not take the message")
+			// signalmeow does not say why a note to oneself failed.
+			return errors.New("no reason was given")
 		}
 		return res.Error
 	}
@@ -361,6 +418,10 @@ func (s *Session) sendNew(ctx context.Context, to *target, r *Request) (*Sent, e
 // keep stores what was sent. It is sent by now: failing to write it down is
 // logged, never told as a failure to send.
 func (s *Session) keep(what string, fn func(ctx context.Context) error) {
+	if !s.storing.enter() {
+		return
+	}
+	defer s.storing.leave()
 	ctx, cancel := context.WithTimeout(s.log.WithContext(context.Background()), storeWait)
 	defer cancel()
 	if err := fn(ctx); err != nil {

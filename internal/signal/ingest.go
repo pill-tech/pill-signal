@@ -100,14 +100,16 @@ func (s *Session) chatEvent(ctx context.Context, evt *events.ChatEvent) error {
 		if mediaType == store.MediaViewOnce {
 			return nil
 		}
-		err := s.Store.EditMessage(ctx, sender, editOf, sentAt, text, atts)
+		err := s.Store.Apply(ctx, &store.Change{
+			Kind: store.ChangeEdit, Author: sender, At: editOf, EditedAt: sentAt, Text: text, Attachments: atts, ExpiresIn: dm.GetExpireTimer(),
+		})
 		s.wakeMedia()
-		return ignoreMissing(err)
+		return err
 	}
 	switch {
 	case dm.Delete != nil:
 		// Named by its own sender alone: no one deletes another's message so.
-		return ignoreMissing(s.Store.RemoteDelete(ctx, sender, millis(dm.Delete.GetTargetSentTimestamp())))
+		return s.Store.Apply(ctx, &store.Change{Kind: store.ChangeDelete, Author: sender, At: millis(dm.Delete.GetTargetSentTimestamp())})
 	case dm.AdminDelete != nil:
 		return s.adminDelete(ctx, dm.AdminDelete, group, chatID, sender, evt.Info.GroupRevision)
 	case dm.Reaction != nil:
@@ -116,8 +118,10 @@ func (s *Session) chatEvent(ctx context.Context, evt *events.ChatEvent) error {
 		if err != nil {
 			return nil
 		}
-		return ignoreMissing(s.Store.React(ctx, author.String(), millis(r.GetTargetSentTimestamp()),
-			store.Reaction{Sender: sender, Emoji: r.GetEmoji(), SentAt: sentAt}, r.GetRemove()))
+		return s.Store.Apply(ctx, &store.Change{
+			Kind: store.ChangeReact, Chat: chatID, Author: author.String(), At: millis(r.GetTargetSentTimestamp()),
+			Reaction: store.Reaction{Sender: sender, Emoji: r.GetEmoji(), SentAt: sentAt}, Remove: r.GetRemove(),
+		})
 	case dm.GetFlags()&uint32(signalpb.DataMessage_EXPIRATION_TIMER_UPDATE) != 0:
 		if group {
 			return nil
@@ -168,8 +172,13 @@ func (s *Session) adminDelete(ctx context.Context, d *signalpb.DataMessage_Admin
 	}
 	author, at := uuid.UUID(d.GetTargetAuthorAciBinary()).String(), millis(d.GetTargetSentTimestamp())
 	ref, err := s.Store.Find(ctx, author, at)
-	if err != nil {
-		return ignoreMissing(err)
+	if errors.Is(err, store.ErrNotFound) {
+		// It may be in the history still to come.
+		if pending, err := s.Store.HistoryPending(ctx); err != nil || !pending {
+			return err
+		}
+	} else if err != nil {
+		return err
 	} else if ref.ChatID != chatID {
 		return nil
 	}
@@ -186,7 +195,7 @@ func (s *Session) adminDelete(ctx context.Context, d *signalpb.DataMessage_Admin
 	if !g.Admin(sender) {
 		return nil
 	}
-	return ignoreMissing(s.Store.RemoteDelete(ctx, author, at))
+	return s.Store.Apply(ctx, &store.Change{Kind: store.ChangeDelete, Chat: chatID, Author: author, At: at})
 }
 
 // convert reads what a message says: its kind, its words and its files.
@@ -355,6 +364,9 @@ func (s *Session) conversation(ctx context.Context, id *signalpb.ConversationIde
 }
 
 func (s *Session) byPhone(ctx context.Context, phone string) (string, error) {
+	if kind, _ := store.ParseIdent(phone); kind != store.IdentPhone {
+		return "", nil
+	}
 	c, err := s.Store.ResolveContact(ctx, phone)
 	if errors.Is(err, store.ErrNotFound) {
 		return "", nil
@@ -391,7 +403,7 @@ func (s *Session) deleteForMe(ctx context.Context, evt *events.DeleteForMe) erro
 				return err
 			} else if who == "" {
 				continue
-			} else if err = s.Store.RemoveMessage(ctx, who, millis(m.GetSentTimestamp())); err != nil {
+			} else if err = s.Store.Apply(ctx, &store.Change{Kind: store.ChangeForget, Author: who, At: millis(m.GetSentTimestamp())}); err != nil {
 				return err
 			}
 		}
@@ -401,7 +413,10 @@ func (s *Session) deleteForMe(ctx context.Context, evt *events.DeleteForMe) erro
 			return err
 		} else if who == "" {
 			continue
-		} else if err = s.Store.RemoveAttachment(ctx, who, millis(d.GetTargetMessage().GetSentTimestamp()), d.GetFallbackDigest(), d.GetFallbackPlaintextHash()); err != nil {
+		} else if err = s.Store.Apply(ctx, &store.Change{
+			Kind: store.ChangeForgetFile, Author: who, At: millis(d.GetTargetMessage().GetSentTimestamp()),
+			Digest: d.GetFallbackDigest(), PlaintextHash: d.GetFallbackPlaintextHash(),
+		}); err != nil {
 			return err
 		}
 	}
@@ -420,7 +435,7 @@ func (s *Session) deleteForMe(ctx context.Context, evt *events.DeleteForMe) erro
 		if upTo == 0 {
 			upTo = millis(evt.Timestamp)
 		}
-		if err = s.Store.RemoveChat(ctx, chat, upTo); err != nil {
+		if err = s.Store.Apply(ctx, &store.Change{Kind: store.ChangeForgetChat, Chat: chat, At: upTo}); err != nil {
 			return err
 		}
 	}
@@ -443,5 +458,5 @@ func (s *Session) requestResponse(ctx context.Context, evt *events.MessageReques
 	if chat == "" {
 		return nil
 	}
-	return s.Store.RemoveChat(ctx, chat, millis(evt.Timestamp))
+	return s.Store.Apply(ctx, &store.Change{Kind: store.ChangeForgetChat, Chat: chat, At: millis(evt.Timestamp)})
 }

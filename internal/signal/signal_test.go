@@ -1,6 +1,7 @@
 package signal
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"path/filepath"
@@ -235,11 +236,25 @@ func TestAnUnwritableStoreEndsTheSession(t *testing.T) {
 }
 
 func TestSendFaults(t *testing.T) {
-	for want, err := range map[string]error{
-		fault.RateLimited: signalmeow.ErrRateLimited, fault.NotFound: signalmeow.ErrUnregisteredUser, fault.Internal: errors.New("x"),
+	lost := errors.New("retried 3 times, giving up")
+	for _, c := range []struct {
+		err          error
+		begun, group bool
+		want         string
+	}{
+		{signalmeow.ErrRateLimited, false, false, fault.RateLimited},
+		{signalmeow.ErrRateLimited, true, false, fault.RateLimited},
+		{signalmeow.ErrRateLimited, true, true, fault.OutcomeUnknown},
+		{signalmeow.ErrUnregisteredUser, true, false, fault.NotFound},
+		{lost, true, false, fault.OutcomeUnknown},
+		{lost, true, true, fault.OutcomeUnknown},
+		{lost, false, false, fault.Internal},
+		{context.DeadlineExceeded, true, false, fault.OutcomeUnknown},
+		{context.DeadlineExceeded, false, false, fault.Timeout},
+		{store.ErrNotFound, false, false, fault.NotFound},
 	} {
-		if got := fault.Of(sendFault(err)).Code; got != want {
-			t.Errorf("%v is %s", err, got)
+		if got := fault.Of(sendFault(c.err, c.begun, c.group)).Code; got != c.want {
+			t.Errorf("%v, begun %v, group %v: %s", c.err, c.begun, c.group, got)
 		}
 	}
 	sent, err := DecodeAnswer(encodeAnswer(&Sent{ChatID: "c", Timestamp: 5}, nil))

@@ -67,9 +67,13 @@ func (a *app) sendFile() error {
 	if r.Staged, err = signal.StageFile(a.dir, path); err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(store.StagedPath(a.dir, r.Staged)) }()
 	r.FileName = strings.ToValidUTF8(filepath.Base(path), "_")
-	return a.send(r)
+	err = a.send(r)
+	if !fault.Is(err, fault.OutcomeUnknown) {
+		// Otherwise a sync may still be reading it, and removes it after.
+		_ = os.Remove(store.StagedPath(a.dir, r.Staged))
+	}
+	return err
 }
 
 func (a *app) react() error {
@@ -141,26 +145,48 @@ func (a *app) sendHeld(ctx context.Context, r *signal.Request) (sent *signal.Sen
 		if err != nil {
 			return err
 		}
-		if err = signal.Tidy(ctx, s); err != nil {
-			return err
-		}
 		// Not ctx: the connection outlives the send's own time by a little, so
 		// what came in meanwhile is stored and acknowledged.
 		live, stop := context.WithCancel(a.ctx)
 		defer stop()
-		defer s.Stop(stopWait)
-		if err = s.Start(live, connectWait); err != nil {
-			if fault.Is(err, fault.SessionRevoked) {
-				err = errors.Join(err, s.Revoke(context.WithoutCancel(a.ctx), "signal refused this device's credentials"))
+		defer func() {
+			s.Close(closeWait)
+			if s.Revoked() {
+				if err := s.Revoke(context.WithoutCancel(a.ctx)); err != nil {
+					a.log.Error().Err(err).Msg("Failed to clear the revoked device's store")
+				}
 			}
+		}()
+		if err = signal.Tidy(ctx, s); err != nil {
+			return err
+		}
+		if err = s.Start(live, connectWait); err != nil {
 			return err
 		}
 		sent, err = s.Send(ctx, r)
 		return err
 	})
+	if sent == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		// Send says for itself what became of a message, so this is from before.
+		return nil, signal.NotSent()
+	}
 	return sent, err
 }
 
+// answerWait is how long past its deadline a request under way is still
+// waited for: its end is worth more than a prompt "unknown".
+var answerWait = 30 * time.Second
+
+// interruptWait is that when the person at the keyboard gave up.
+const interruptWait = 5 * time.Second
+
+// handOver has the sync that holds the store send the request.
+//
+// From the moment it is queued, the sync may send it. So from there on it is
+// "not sent" only if the store itself says so: the request was taken back
+// before anyone claimed it, or its time ran out unclaimed. Whatever else goes
+// wrong, such as a store too busy to answer, is tried again until the wait is
+// over, and then the outcome is unknown.
 func (a *app) handOver(ctx context.Context, r *signal.Request, deadline time.Time) (*signal.Sent, error) {
 	// A context the timeout does not end: taking a request back, or reading
 	// its answer, is what comes after it.
@@ -172,75 +198,84 @@ func (a *app) handOver(ctx context.Context, r *signal.Request, deadline time.Tim
 	defer func() { _ = st.Close() }()
 	if acc, err := st.Account(ctx); err != nil {
 		return nil, err
-	} else if acc == nil || !acc.Usable {
+	} else if acc == nil {
 		return nil, fault.New(fault.NotLinked, "this store is not linked to a Signal account")
+	} else if !acc.Usable {
+		return nil, fault.New(fault.SessionRevoked, "Signal no longer accepts this linked device: link it again")
 	}
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return nil, err
 	}
-	id, err := st.Queue(ctx, string(raw), deadline)
+	// calm here too: cut short, it would be in doubt whether it was queued.
+	id, err := st.Queue(calm, string(raw), deadline)
 	if err != nil {
 		return nil, err
 	}
-	// Past the deadline a request under way is still waited for: its end is
-	// worth more than a prompt "unknown".
-	grace := time.NewTimer(time.Until(deadline) + 30*time.Second)
-	defer grace.Stop()
+	wait := time.NewTimer(time.Until(deadline) + answerWait)
+	defer wait.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	expired := ctx.Done()
+	late, ended := false, ctx.Done()
 	for {
 		select {
-		case <-expired:
-			expired = nil
-			if back, err := st.TakeBack(calm, id); err != nil {
-				return nil, err
-			} else if back {
-				return nil, fault.New(fault.Timeout, "not sent: the running sync did not get to it in time")
+		case <-ended:
+			late, ended = true, nil
+			if a.ctx.Err() != nil {
+				wait.Reset(interruptWait)
 			}
-		case <-grace.C:
-			_ = st.Forget(calm, id)
+		case <-wait.C:
 			return nil, signal.Unknown()
 		case <-tick.C:
 		}
 		state, result, err := st.OutboxState(calm, id)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, fault.New(fault.Timeout, "not sent: the running sync did not get to it in time")
-		} else if err != nil {
-			return nil, err
-		}
-		if state == store.OutDone {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			// Only age removes another's request, and it may have run.
+			return nil, signal.Unknown()
+		case err != nil:
+			continue
+		case state == store.OutDone:
 			_ = st.Forget(calm, id)
 			return signal.DecodeAnswer(result)
+		case state == store.OutExpired:
+			_ = st.Forget(calm, id)
+			return nil, signal.NotSent()
+		case late && state == store.OutQueued:
+			if back, err := st.TakeBack(calm, id); err == nil && back {
+				return nil, signal.NotSent()
+			}
 		}
-		if expired == nil {
+		if late {
 			continue
 		}
 		// The sync may have ended meanwhile: then send it here.
 		lock, err := store.TryLock(a.dir)
-		if errors.Is(err, store.ErrLocked) {
-			continue
-		} else if err != nil {
-			return nil, err
-		}
-		back, err := st.TakeBack(calm, id)
 		if err != nil {
-			lock.Release()
-			return nil, err
-		} else if !back {
-			lock.Release()
-			// Claimed by a sync that is no more, or answered just now: the
-			// next look tells, and the next holder settles the first case.
-			if state == store.OutRunning {
-				if state, _, err = st.OutboxState(calm, id); err == nil && state == store.OutRunning {
-					_ = st.Forget(calm, id)
-					return nil, signal.Unknown()
-				}
-			}
 			continue
 		}
-		defer lock.Release()
-		return a.sendHeld(ctx, r)
+		sent, settled, err := a.takeOver(ctx, st, id, r)
+		lock.Release()
+		if settled {
+			return sent, err
+		}
 	}
+}
+
+// takeOver settles a request whose sync is no more. The caller holds the
+// store's lock, so nobody else can be sending it.
+func (a *app) takeOver(ctx context.Context, st *store.Store, id int64, r *signal.Request) (sent *signal.Sent, settled bool, err error) {
+	calm := context.WithoutCancel(a.ctx)
+	back, err := st.TakeBack(calm, id)
+	if err != nil {
+		return nil, false, nil
+	} else if back {
+		sent, err = a.sendHeld(ctx, r)
+		return sent, true, err
+	}
+	if state, _, err := st.OutboxState(calm, id); err == nil && state == store.OutRunning {
+		_ = st.Forget(calm, id)
+		return nil, true, signal.Unknown()
+	}
+	return nil, false, nil
 }

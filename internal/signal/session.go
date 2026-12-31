@@ -54,6 +54,53 @@ type Session struct {
 
 	sendMu sync.Mutex
 	lastTS int64
+
+	// work is what Sync started; storing is whoever writes to the store on
+	// their own time. Close waits for both.
+	work      sync.WaitGroup
+	storing   door
+	closeOnce sync.Once
+	closed    bool
+}
+
+// door lets work in until it is shut, and knows when the last of it is out.
+type door struct {
+	mu     sync.Mutex
+	inside int
+	isShut bool
+	empty  chan struct{}
+}
+
+func (d *door) enter() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.isShut {
+		return false
+	}
+	d.inside++
+	return true
+}
+
+func (d *door) leave() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inside--
+	if d.isShut && d.inside == 0 {
+		close(d.empty)
+	}
+}
+
+// shut lets nothing more in. What it returns is closed once all are out.
+func (d *door) shut() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.isShut {
+		d.isShut, d.empty = true, make(chan struct{})
+		if d.inside == 0 {
+			close(d.empty)
+		}
+	}
+	return d.empty
 }
 
 // Open loads the linked device from the store.
@@ -67,7 +114,8 @@ func Open(ctx context.Context, st *store.Store, log zerolog.Logger) (*Session, e
 	} else if acc == nil {
 		return nil, fault.New(fault.NotLinked, "this store is not linked to a Signal account")
 	} else if !acc.Usable {
-		return nil, errRevoked()
+		// Whoever lost the credentials may have ended before the rest was done.
+		return nil, errors.Join(errRevoked(), Seal(context.WithoutCancel(ctx), st, "found without credentials"))
 	}
 	devices, err := st.Devices.GetAllDevices(ctx)
 	if err != nil {
@@ -133,7 +181,19 @@ func (s *Session) watch(statuses <-chan signalmeow.SignalConnectionStatus) {
 			s.end(fault.New(fault.Network, "the connection to Signal keeps failing: %v", status.Err))
 		}
 	}
-	s.end(fault.New(fault.Network, "the connection to Signal ended"))
+	s.end(s.whyEnded())
+}
+
+// whyEnded tells a connection that ended from a device that was dropped.
+// Signal refusing the device's keys makes signalmeow sign out by itself: it
+// clears the credentials, closes the connection, and only then says so.
+func (s *Session) whyEnded() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if acc, err := s.Store.Account(ctx); err == nil && acc != nil && !acc.Usable {
+		return errRevoked()
+	}
+	return fault.New(fault.Network, "the connection to Signal ended")
 }
 
 func (s *Session) end(err error) {
@@ -156,30 +216,47 @@ func (s *Session) Err() error {
 	}
 }
 
-// Stop closes the connection, waiting no longer than wait: a supervisor
-// gives a process little time to end, and everything kept is already on disk.
+// Close ends the connection and then waits for everything of the session that
+// writes to the store: once it returns true, nothing does any more, and the
+// store can be wiped, closed or given to another process. It waits no longer
+// than wait, as a supervisor gives a process little time to end. Any context
+// given to what Sync runs has ended by now.
 //
 // signalmeow's own StopReceiveLoops is not used: it clears the connections
 // from the client while its key check, which it does not wait for, may still
 // be reading them.
-func (s *Session) Stop(wait time.Duration) {
-	if s.stop == nil {
-		return
-	}
+func (s *Session) Close(wait time.Duration) bool {
+	s.closeOnce.Do(func() { s.closed = s.close(wait) })
+	return s.closed
+}
+
+func (s *Session) close(wait time.Duration) bool {
+	timeout, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
 	// What was cut off by this has nothing to say that helps anyone.
 	s.quiet.on.Store(true)
-	s.stop()
-	done := make(chan struct{})
+	worked := make(chan struct{})
 	go func() {
-		defer close(done)
-		_ = s.Client.AuthedWS.Close()
-		_ = s.Client.UnauthedWS.Close()
-		_ = s.Client.GRPC.Close()
+		defer close(worked)
+		if s.stop != nil {
+			s.stop()
+			_ = s.Client.AuthedWS.Close()
+			_ = s.Client.UnauthedWS.Close()
+			_ = s.Client.GRPC.Close()
+		}
+		s.work.Wait()
 	}()
-	select {
-	case <-done:
-	case <-time.After(wait):
+	ended := true
+	// The door is shut last: what the workers leave behind, an answer to a
+	// sender above all, still goes in.
+	for _, step := range []func() <-chan struct{}{func() <-chan struct{} { return worked }, s.storing.shut} {
+		select {
+		case <-step():
+		case <-timeout.Done():
+			ended = false
+		}
 	}
+	return ended
 }
 
 // hush drops log lines once it is on.
@@ -191,26 +268,45 @@ func (h *hush) Run(e *zerolog.Event, _ zerolog.Level, _ string) {
 	}
 }
 
-// Revoke records that Signal dropped this device: no credentials, no message
-// with a timer, as no sync will be there to remove it in time, and the
-// marker that tells a supervisor not to start again. The credentials go
-// before the marker is left: a marker beside working ones is an old one that
-// a new link had no time to remove (see Settle).
-func (s *Session) Revoke(ctx context.Context, reason string) error {
-	return errors.Join(
-		s.Client.Store.ClearPassword(ctx),
-		s.Client.Store.ClearDeviceKeys(ctx),
-		s.Store.ForgetDisappearing(ctx),
-		store.MarkRevoked(s.Store.Dir(), reason, time.Now()),
-	)
+// Revoked says whether Signal dropped this device during the session.
+func (s *Session) Revoked() bool { return fault.Is(s.Err(), fault.SessionRevoked) }
+
+// Revoke records that Signal dropped this device. The session is closed
+// first: a message stored after this would stay for good.
+func (s *Session) Revoke(ctx context.Context) error {
+	s.Close(revokeWait)
+	return Seal(ctx, s.Store, "signal refused this device's credentials")
 }
 
-// storeWait bounds one event's work in the store.
-const storeWait = 2 * time.Minute
+// Seal leaves a store as Signal dropping its device must: no keys, no message
+// with a timer, as no sync will be there to remove it in time, and the marker
+// that tells a supervisor not to start again. The keys go before the marker
+// is left: a marker beside working ones is an old one that a new link had no
+// time to remove (see Settle). Doing it again does no harm.
+func Seal(ctx context.Context, st *store.Store, reason string) error {
+	err := errors.Join(st.ForgetKeys(ctx), st.ForgetDisappearing(ctx))
+	if store.Revoked(st.Dir()) {
+		return err
+	}
+	return errors.Join(err, store.MarkRevoked(st.Dir(), reason, time.Now()))
+}
+
+const (
+	// storeWait bounds one event's work in the store. A long history is
+	// written in one go that can take minutes, and an event that waits for it
+	// must not be taken for a store that cannot be written.
+	storeWait = 15 * time.Minute
+	// revokeWait is how long a session has to end once its device is dropped.
+	revokeWait = 30 * time.Second
+)
 
 // handle stores one event. Its answer is what acknowledges a message: false
 // leaves it on Signal's servers to come again.
 func (s *Session) handle(raw events.SignalEvent) (ok bool) {
+	if !s.storing.enter() {
+		return false
+	}
+	defer s.storing.leave()
 	s.lastEvent.Store(time.Now().UnixMilli())
 	defer func() {
 		if p := recover(); p != nil {

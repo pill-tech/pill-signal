@@ -238,16 +238,20 @@ func Settle(ctx context.Context, st *store.Store) error {
 	return st.SetMeta(ctx, store.MetaLinkedACI, acc.ACI)
 }
 
-// Unlink takes this device off the account and forgets its keys. Messages
-// stay readable, but none with a timer: no sync will be there to remove it.
+// Unlink takes this device off the account, ends the session and forgets the
+// device's keys.
 func (s *Session) Unlink(ctx context.Context) error {
-	if err := s.Client.Unlink(ctx); err != nil {
+	err := s.Client.Unlink(ctx)
+	s.Close(closeWait)
+	if err != nil {
 		return fault.New(fault.Network, "Signal did not take the device off the account: %v", err)
 	}
-	return Forget(ctx, s.Store)
+	return Forget(context.WithoutCancel(ctx), s.Store)
 }
 
-// Forget removes the device's keys from the store.
+// Forget removes the device's keys from the store. Messages stay readable,
+// but none with a timer: no sync will be there to remove it. No session may
+// be using the store.
 func Forget(ctx context.Context, st *store.Store) error {
 	return errors.Join(
 		st.ForgetOtherDevices(ctx, ""),

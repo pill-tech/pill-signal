@@ -94,6 +94,11 @@ type Server struct {
 	paths map[string]int
 	// slow is waited before a message is taken.
 	slow time.Duration
+	// archiveWait is waited before a device is told of its history.
+	archiveWait time.Duration
+	// refusePNIKeys answers keys for a phone number's identity with 422, as
+	// Signal does to a device whose number moved on.
+	refusePNIKeys bool
 	// tampered names a file served with its last byte changed.
 	tampered string
 }
@@ -327,6 +332,20 @@ func (s *Server) Slow(d time.Duration) {
 	s.slow = d
 }
 
+// DelayHistory makes the server wait before it tells of a history.
+func (s *Server) DelayHistory(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.archiveWait = d
+}
+
+// RefusePNIKeys makes the server refuse keys for phone number identities.
+func (s *Server) RefusePNIKeys() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusePNIKeys = true
+}
+
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == web.WebsocketProvisioningPath:
@@ -549,13 +568,20 @@ func (s *Server) answer(ctx context.Context, acc *Account, dev *device, id int, 
 	route := r.GetVerb() + " " + path
 	s.mu.Lock()
 	s.paths[route]++
-	slow := s.slow
+	slow, archiveWait := s.slow, s.archiveWait
 	s.mu.Unlock()
 	if route == "PUT /v1/devices/link" {
 		return s.link(r)
 	}
 	if dev == nil {
 		return http.StatusUnauthorized, nil
+	}
+	if route == "GET /v1/devices/transfer_archive" {
+		select {
+		case <-time.After(archiveWait):
+		case <-ctx.Done():
+			return http.StatusInternalServerError, nil
+		}
 	}
 	if strings.HasPrefix(route, "PUT /v1/messages/") {
 		select {
@@ -569,6 +595,11 @@ func (s *Server) answer(ctx context.Context, acc *Account, dev *device, id int, 
 	switch {
 	case route == "PUT /v1/devices/capabilities":
 		return http.StatusOK, nil
+	case s.refusePNIKeys && strings.Contains(r.GetPath(), "identity=pni"):
+		if r.GetVerb() == http.MethodGet {
+			return http.StatusOK, jsonOf(map[string]int{"count": 0, "pqCount": 0})
+		}
+		return http.StatusUnprocessableEntity, nil
 	case route == "GET /v2/keys":
 		return http.StatusOK, jsonOf(map[string]int{"count": len(dev.pre), "pqCount": len(dev.pq)})
 	case route == "PUT /v2/keys":
