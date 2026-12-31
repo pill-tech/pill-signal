@@ -29,7 +29,12 @@ func check(t *testing.T, err error) {
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "s p?a#ce"), time.Second)
+	return newStoreWaiting(t, time.Second)
+}
+
+func newStoreWaiting(t *testing.T, busy time.Duration) *Store {
+	t.Helper()
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "s p?a#ce"), busy)
 	check(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	exec(t, s, `INSERT INTO signalmeow_device (aci_uuid, aci_identity_key_pair, registration_id, pni_uuid, pni_identity_key_pair,
@@ -196,7 +201,8 @@ func TestExpiredIsNeverReturnedAndThenGone(t *testing.T) {
 }
 
 func TestTheLogIsEmptiedOnceReadersAreGone(t *testing.T) {
-	s := newStore(t)
+	const busy = 30 * time.Second
+	s := newStoreWaiting(t, busy)
 	log := func() int64 {
 		info, err := os.Stat(filepath.Join(s.dir, dbFile+"-wal"))
 		check(t, err)
@@ -212,10 +218,13 @@ func TestTheLogIsEmptiedOnceReadersAreGone(t *testing.T) {
 	if !rows.Next() {
 		t.Fatal("nothing to read")
 	}
-	began := time.Now()
 	check(t, s.RemoveMessage(t.Context(), ann, 1000))
+	began := time.Now()
 	check(t, s.settle(t.Context(), true))
-	if took := time.Since(began); took > 2*logWait || log() == 0 {
+	// It waits for logWait, not for as long as a write may. SQLite counts the
+	// sleeps it asks for, not the time they take, so a slow machine can go well
+	// past logWait, but a wait for busy is never shorter than busy.
+	if took := time.Since(began); took >= busy || log() == 0 {
 		t.Errorf("took %v, the log is %d", took, log())
 	}
 	check(t, rows.Close())
@@ -226,7 +235,7 @@ func TestTheLogIsEmptiedOnceReadersAreGone(t *testing.T) {
 	}
 	var wait int
 	check(t, s.db.QueryRow(t.Context(), "PRAGMA busy_timeout").Scan(&wait))
-	if wait != 1000 {
+	if int64(wait) != busy.Milliseconds() {
 		t.Errorf("writers now wait %d", wait)
 	}
 }
