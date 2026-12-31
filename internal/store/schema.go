@@ -90,8 +90,10 @@ var schema = []string{
 
 	// state: pending (to be cached), cached (blob names media/<blob>),
 	// remote (on Signal's servers, not cached), gone (nowhere to get it).
+	// An id is never given twice: a download that ends after its row was
+	// replaced must not find another one under its number.
 	`CREATE TABLE attachments (
-		id             INTEGER PRIMARY KEY,
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
 		message        INTEGER NOT NULL REFERENCES messages (rowid) ON DELETE CASCADE,
 		idx            INTEGER NOT NULL,
 		long_text      INTEGER NOT NULL DEFAULT 0,
@@ -134,9 +136,19 @@ var schema = []string{
 		PRIMARY KEY (message, sender)
 	) WITHOUT ROWID`,
 
+	// Edits, deletions and reactions that came while the phone's history was
+	// still on its way, to be made again once it is in: see Change.
+	`CREATE TABLE held_changes (
+		id         INTEGER PRIMARY KEY,
+		change     TEXT NOT NULL,
+		expires_at INTEGER
+	)`,
+
+	// An id is never given twice: a sender that slept must not read the
+	// answer to another's request as its own.
 	`CREATE TABLE outbox (
-		id       INTEGER PRIMARY KEY,
-		state    TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done')),
+		id       INTEGER PRIMARY KEY AUTOINCREMENT,
+		state    TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'expired')),
 		deadline INTEGER NOT NULL,
 		request  TEXT NOT NULL,
 		result   TEXT NOT NULL DEFAULT ''

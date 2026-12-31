@@ -324,11 +324,20 @@ func (s *Store) findWhere(ctx context.Context, where string, args ...any) (*Ref,
 	return r, nil
 }
 
+// removing notes that a removal was committed, for the next sweep to empty
+// the log of what it removed.
+func (s *Store) removing(err error) error {
+	if err == nil {
+		s.Unsettle()
+	}
+	return err
+}
+
 // EditMessage replaces a message's words with its sender's newer ones. The
 // timer stays the first version's. An edit older than one already applied is
 // kept only as another time the message goes by.
 func (s *Store) EditMessage(ctx context.Context, sender string, targetAt, editedAt int64, text string, atts []Attachment) error {
-	return s.Txn(ctx, func(ctx context.Context) error {
+	return s.removing(s.Txn(ctx, func(ctx context.Context) error {
 		ref, err := s.Find(ctx, sender, targetAt)
 		if err != nil {
 			return err
@@ -359,13 +368,13 @@ func (s *Store) EditMessage(ctx context.Context, sender string, targetAt, edited
 			return err
 		}
 		return s.addAttachments(ctx, ref.Row, atts)
-	})
+	}))
 }
 
 // RemoteDelete blanks a message its sender (or a group's admin) deleted for
 // everyone. A tombstone stays so a later copy does not bring it back.
 func (s *Store) RemoteDelete(ctx context.Context, sender string, targetAt int64) error {
-	return s.Txn(ctx, func(ctx context.Context) error {
+	return s.removing(s.Txn(ctx, func(ctx context.Context) error {
 		ref, err := s.Find(ctx, sender, targetAt)
 		if err != nil {
 			return err
@@ -381,25 +390,25 @@ func (s *Store) RemoteDelete(ctx context.Context, sender string, targetAt int64)
 			}
 		}
 		return nil
-	})
+	}))
 }
 
 // RemoveMessage forgets a message the member deleted for themselves.
 func (s *Store) RemoveMessage(ctx context.Context, sender string, at int64) error {
 	_, err := s.db.Exec(ctx, "DELETE FROM messages WHERE rowid=(SELECT message FROM message_times WHERE sender=$1 AND at=$2)", sender, at)
-	return err
+	return s.removing(err)
 }
 
 // RemoveChat forgets a chat's messages up to a time, and the chat itself
 // when none is left.
 func (s *Store) RemoveChat(ctx context.Context, chatID string, upTo int64) error {
-	return s.Txn(ctx, func(ctx context.Context) error {
+	return s.removing(s.Txn(ctx, func(ctx context.Context) error {
 		if _, err := s.db.Exec(ctx, "DELETE FROM messages WHERE chat_id=$1 AND sent_at<=$2", chatID, upTo); err != nil {
 			return err
 		}
 		_, err := s.db.Exec(ctx, "DELETE FROM chats WHERE chat_id=$1 AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id=$1)", chatID)
 		return err
-	})
+	}))
 }
 
 func (s *Store) putReaction(ctx context.Context, row int64, r Reaction) error {
@@ -432,7 +441,7 @@ func (s *Store) RemoveAttachment(ctx context.Context, sender string, at int64, d
 		DELETE FROM attachments WHERE message=(SELECT message FROM message_times WHERE sender=$1 AND at=$2)
 			AND ((length($3)=32 AND digest=$3) OR (length($4)=32 AND plaintext_hash=$4))
 	`, sender, at, digest, plaintextHash)
-	return err
+	return s.removing(err)
 }
 
 // MergeKnown moves chats kept under a phone number to accounts since known.

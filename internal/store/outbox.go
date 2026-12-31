@@ -15,14 +15,23 @@ import (
 // lock's holder, and answered in place. No socket is opened for it.
 //
 // A row runs at most once. Its writer takes it back before it is claimed, or
-// waits for the answer; it is never run after its deadline.
+// waits for the answer; it is never claimed after its deadline. Only its
+// writer, or age, removes a row: one that is missing says nothing of whether
+// its message was sent.
 
 // States of an outbox row.
 const (
 	OutQueued  = "queued"
 	OutRunning = "running"
 	OutDone    = "done"
+	// OutExpired: its deadline passed before anyone claimed it. It was not
+	// sent and will not be.
+	OutExpired = "expired"
 )
+
+// outKeep is how long past its deadline an answer waits to be read. Its
+// writer looks for it for half a minute.
+const outKeep = 10 * time.Minute
 
 // Queue adds a request to the outbox.
 func (s *Store) Queue(ctx context.Context, request string, deadline time.Time) (int64, error) {
@@ -66,16 +75,37 @@ func (s *Store) Claim(ctx context.Context) (id int64, request string, err error)
 	if err = s.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM outbox WHERE state='queued')").Scan(&waiting); err != nil || !waiting {
 		return 0, "", err
 	}
-	err = s.db.QueryRow(ctx, `
-		UPDATE outbox SET state='running'
-		WHERE id=(SELECT id FROM outbox WHERE state='queued' AND deadline>$1 ORDER BY id LIMIT 1)
-		RETURNING id, request
-	`, s.nowMS()).Scan(&id, &request)
-	if errors.Is(err, sql.ErrNoRows) {
-		_, err = s.db.Exec(ctx, "DELETE FROM outbox WHERE state='queued' AND deadline<=$1", s.nowMS())
+	err = s.Txn(ctx, func(ctx context.Context) error {
+		// The clock is read here, with the write lock held: waiting for it can
+		// take minutes, and a deadline may pass meanwhile.
+		if err := s.expireRequests(ctx); err != nil {
+			return err
+		}
+		err := s.db.QueryRow(ctx, `
+			UPDATE outbox SET state='running' WHERE id=(SELECT id FROM outbox WHERE state='queued' ORDER BY id LIMIT 1)
+			RETURNING id, request
+		`).Scan(&id, &request)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
 		return 0, "", err
 	}
-	return
+	return id, request, nil
+}
+
+// expireRequests settles requests nobody claimed in time as not sent.
+func (s *Store) expireRequests(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, "UPDATE outbox SET state='expired', request='' WHERE state='queued' AND deadline<=$1", s.nowMS())
+	return err
+}
+
+// pruneOutbox removes answers whose writers are long gone.
+func (s *Store) pruneOutbox(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, "DELETE FROM outbox WHERE state IN ('done', 'expired') AND deadline<=$1", s.nowMS()-outKeep.Milliseconds())
+	return err
 }
 
 // Answer finishes a claimed request.
@@ -84,12 +114,15 @@ func (s *Store) Answer(ctx context.Context, id int64, result string) error {
 	return err
 }
 
-// ResetOutbox clears what an earlier holder left: a request it was running
+// ResetOutbox settles what an earlier holder left: a request it was running
 // when it ended has an unknown outcome, said so to whoever still waits.
-// Answers nobody read are dropped.
+// Answers not read yet stay for their writers.
 func (s *Store) ResetOutbox(ctx context.Context, unknown string) error {
 	return s.Txn(ctx, func(ctx context.Context) error {
-		if _, err := s.db.Exec(ctx, "DELETE FROM outbox WHERE state='done' OR (state='queued' AND deadline<=$1)", s.nowMS()); err != nil {
+		if err := s.expireRequests(ctx); err != nil {
+			return err
+		}
+		if err := s.pruneOutbox(ctx); err != nil {
 			return err
 		}
 		_, err := s.db.Exec(ctx, "UPDATE outbox SET state='done', request='', result=$1 WHERE state='running'", unknown)

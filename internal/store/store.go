@@ -114,6 +114,8 @@ func Open(ctx context.Context, dir string, busy time.Duration) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
+	// An earlier process may have ended before it emptied the log.
+	s.Unsettle()
 	for _, name := range []string{dbFile, dbFile + "-wal", dbFile + "-shm"} {
 		if err = os.Chmod(filepath.Join(dir, name), 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
 			_ = s.Close()
@@ -292,6 +294,16 @@ func (s *Store) Account(ctx context.Context) (*Account, error) {
 	}
 	a.History, err = s.Meta(ctx, MetaHistory)
 	return &a, err
+}
+
+// MasterKey reads the key of the account's contact list, nil until it came.
+// It is read from the store as signalmeow may be writing its own copy.
+func (s *Store) MasterKey(ctx context.Context) (key []byte, err error) {
+	err = s.db.QueryRow(ctx, "SELECT master_key FROM signalmeow_device WHERE password<>'' LIMIT 1").Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return key, err
 }
 
 const nilUUID = "00000000-0000-0000-0000-000000000000"

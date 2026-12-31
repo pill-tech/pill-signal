@@ -100,7 +100,7 @@ func (s *Store) KeepMedia(ctx context.Context, id int64, f *os.File) error {
 	s.mediaMu.Lock()
 	defer s.mediaMu.Unlock()
 	return s.Txn(ctx, func(ctx context.Context) error {
-		res, err := s.db.Exec(ctx, "UPDATE attachments SET state='cached', blob=$2 WHERE id=$1", id, blob)
+		res, err := s.db.Exec(ctx, "UPDATE attachments SET state='cached', blob=$2 WHERE id=$1 AND state='pending'", id, blob)
 		if err != nil {
 			return err
 		}
@@ -117,10 +117,12 @@ func (s *Store) KeepMedia(ctx context.Context, id int64, f *os.File) error {
 // unless an edit replaced it since.
 func (s *Store) SetLongText(ctx context.Context, id int64, text string) error {
 	return s.Txn(ctx, func(ctx context.Context) error {
-		if _, err := s.db.Exec(ctx, "UPDATE messages SET text=$2 WHERE rowid=(SELECT message FROM attachments WHERE id=$1)", id, text); err != nil {
+		if _, err := s.db.Exec(ctx, `
+			UPDATE messages SET text=$2 WHERE rowid=(SELECT message FROM attachments WHERE id=$1 AND long_text=1 AND state='pending')
+		`, id, text); err != nil {
 			return err
 		}
-		_, err := s.db.Exec(ctx, "UPDATE attachments SET state='gone' WHERE id=$1", id)
+		_, err := s.db.Exec(ctx, "UPDATE attachments SET state='gone' WHERE id=$1 AND long_text=1 AND state='pending'", id)
 		return err
 	})
 }

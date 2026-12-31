@@ -511,12 +511,23 @@ func TestLockIsOneProcessAtATime(t *testing.T) {
 
 func TestOutboxRunsOnceAndInTime(t *testing.T) {
 	s, ctx := newStore(t), t.Context()
-	soon := time.Now().Add(time.Minute)
+	now := time.UnixMilli(1_800_000_000_000)
+	s.now = func() time.Time { return now }
+	state := func(id int64) string {
+		t.Helper()
+		state, _, err := s.OutboxState(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			return "missing"
+		}
+		check(t, err)
+		return state
+	}
+	soon := now.Add(time.Minute)
 	a, err := s.Queue(ctx, "a", soon)
 	check(t, err)
 	b, err := s.Queue(ctx, "b", soon)
 	check(t, err)
-	_, err = s.Queue(ctx, "late", time.Now().Add(-time.Second))
+	late, err := s.Queue(ctx, "secretlate", now.Add(-time.Second))
 	check(t, err)
 	id, req, err := s.Claim(ctx)
 	if err != nil || id != a || req != "a" {
@@ -531,14 +542,275 @@ func TestOutboxRunsOnceAndInTime(t *testing.T) {
 	if id, _, err = s.Claim(ctx); err != nil || id != 0 {
 		t.Errorf("claimed %d past its deadline, or taken back: %v", id, err)
 	}
-	// Its holder ended without an answer.
-	check(t, s.ResetOutbox(ctx, "unknown"))
-	if state, result, err := s.OutboxState(ctx, a); err != nil || state != OutDone || result != "unknown" {
-		t.Errorf("%s %s %v", state, result, err)
+	if state(late) != OutExpired {
+		t.Errorf("one too late is %s", state(late))
 	}
-	check(t, s.Forget(ctx, a))
-	if _, _, err = s.OutboxState(ctx, a); !errors.Is(err, ErrNotFound) {
-		t.Error(err)
+	var left string
+	check(t, s.db.QueryRow(ctx, "SELECT request FROM outbox WHERE id=$1", late).Scan(&left))
+	if left != "" {
+		t.Error("kept the words of a request that will not run")
+	}
+
+	// Its holder ended without an answer. One answered and not read stays.
+	c, err := s.Queue(ctx, "c", soon)
+	check(t, err)
+	_, _, err = s.Claim(ctx)
+	check(t, err)
+	check(t, s.Answer(ctx, c, "sent"))
+	check(t, s.ResetOutbox(ctx, "unknown"))
+	for id, want := range map[int64]string{a: "unknown", c: "sent"} {
+		if state, result, err := s.OutboxState(ctx, id); err != nil || state != OutDone || result != want {
+			t.Errorf("%d: %s %s %v", id, state, result, err)
+		}
+	}
+	now = soon.Add(outKeep - time.Second)
+	check(t, s.ResetOutbox(ctx, "unknown"))
+	if state(c) != OutDone {
+		t.Error("an answer went before its time")
+	}
+	now = now.Add(time.Second)
+	_, err = s.Sweep(ctx)
+	check(t, err)
+	if state(a) != "missing" || state(c) != "missing" || state(late) != "missing" {
+		t.Error("answers nobody reads stay for good")
+	}
+	// A sender that slept must not find another's request under its number.
+	if d, err := s.Queue(ctx, "d", now.Add(time.Minute)); err != nil || d <= c {
+		t.Errorf("number %d was given again: %v", d, err)
+	}
+}
+
+// writing holds the database's write lock, as a history import does.
+func writing(t *testing.T, s *Store) (release func()) {
+	t.Helper()
+	conn, err := s.db.RawDB.Conn(t.Context())
+	check(t, err)
+	_, err = conn.ExecContext(t.Context(), "BEGIN IMMEDIATE")
+	check(t, err)
+	return func() {
+		_, err := conn.ExecContext(context.WithoutCancel(t.Context()), "ROLLBACK")
+		check(t, err)
+		check(t, conn.Close())
+	}
+}
+
+func TestADeadlineThatPassesWhileTheStoreIsBusy(t *testing.T) {
+	s, ctx := newStore(t), t.Context()
+	other, err := Open(ctx, s.dir, 10*time.Second)
+	check(t, err)
+	defer func() { _ = other.Close() }()
+	id, err := s.Queue(ctx, "x", time.Now().Add(300*time.Millisecond))
+	check(t, err)
+	release := writing(t, s)
+	time.AfterFunc(700*time.Millisecond, release)
+	began := time.Now()
+	claimed, _, err := other.Claim(ctx)
+	if err != nil || claimed != 0 {
+		t.Errorf("claimed %d after its deadline: %v", claimed, err)
+	}
+	if time.Since(began) < 500*time.Millisecond {
+		t.Fatal("the claim did not wait")
+	}
+	if state, _, err := s.OutboxState(ctx, id); err != nil || state != OutExpired {
+		t.Errorf("%s %v", state, err)
+	}
+}
+
+// inFiles says whether the database's files hold these words.
+func inFiles(t *testing.T, s *Store, words string) bool {
+	t.Helper()
+	for _, name := range []string{dbFile, dbFile + "-wal"} {
+		raw, err := os.ReadFile(filepath.Join(s.dir, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(words)) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestWhateverIsRemovedLeavesTheFiles(t *testing.T) {
+	const words = "zanzibarsecret"
+	at := time.Now().UnixMilli()
+	for name, remove := range map[string]func(s *Store, ctx context.Context) error{
+		"deleted for everyone": func(s *Store, ctx context.Context) error { return s.RemoteDelete(ctx, ann, at) },
+		"deleted here":         func(s *Store, ctx context.Context) error { return s.RemoveMessage(ctx, ann, at) },
+		"its chat deleted":     func(s *Store, ctx context.Context) error { return s.RemoveChat(ctx, ann, at) },
+		"edited":               func(s *Store, ctx context.Context) error { return s.EditMessage(ctx, ann, at, at+1, "new", nil) },
+		"its file deleted": func(s *Store, ctx context.Context) error {
+			return s.RemoveAttachment(ctx, ann, at, bytes.Repeat([]byte{1}, 32), nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := newStore(t), t.Context()
+			m := &NewMessage{SentAt: at, Text: words}
+			if name == "its file deleted" {
+				m.Text, m.Attachments = "", []Attachment{{FileName: words, CDNKey: "k", Digest: bytes.Repeat([]byte{1}, 32)}}
+			}
+			add(t, s, m)
+			_, err := s.Sweep(ctx)
+			check(t, err)
+			if !inFiles(t, s, words) {
+				t.Fatal("it was never there")
+			}
+			check(t, remove(s, ctx))
+			if n, err := s.Sweep(ctx); err != nil || n != 0 {
+				t.Errorf("%d %v", n, err)
+			}
+			if inFiles(t, s, words) {
+				t.Error("it is still in the files")
+			}
+		})
+	}
+}
+
+func TestForgetKeysLeavesNoSecret(t *testing.T) {
+	s, ctx := newStore(t), t.Context()
+	const words = "bufferedplaintext"
+	exec(t, s, `UPDATE signalmeow_device SET pni_uuid='`+pni+`', aci_identity_key_pair=x'01', pni_identity_key_pair=x'01', master_key=x'01', account_record=x'01',
+		account_entropy_pool='secretpool', ephemeral_backup_key=x'01', media_root_backup_key=x'01', auth_credential_salt=x'01'`)
+	// Both identities have keys, which signalmeow's own clearing leaves out.
+	for _, service := range []string{me, PNIPrefix + pni} {
+		exec(t, s, "INSERT INTO signalmeow_sessions VALUES ($1, $2, $3, 1, x'01')", me, service, ann)
+		exec(t, s, "INSERT INTO signalmeow_pre_keys VALUES ($1, $2, 1, false, x'01')", me, service)
+		exec(t, s, "INSERT INTO signalmeow_kyber_pre_keys VALUES ($1, $2, 1, x'01', false)", me, service)
+	}
+	exec(t, s, "INSERT INTO signalmeow_sender_keys VALUES ($1, $2, 1, 'd', x'01')", me, ann)
+	exec(t, s, "INSERT INTO signalmeow_outbound_sender_key_info VALUES ($1, 'g', 'd', '{}')", me)
+	exec(t, s, "INSERT INTO signalmeow_event_buffer VALUES ($1, x'01', $2, 1, 1)", me, []byte(words))
+
+	check(t, s.ForgetKeys(ctx))
+	check(t, s.ForgetDisappearing(ctx))
+	var secrets int
+	check(t, s.db.QueryRow(ctx, `SELECT COUNT(*) FROM signalmeow_device WHERE password<>'' OR length(aci_identity_key_pair)>0
+		OR length(pni_identity_key_pair)>0 OR master_key IS NOT NULL OR account_record IS NOT NULL OR account_entropy_pool IS NOT NULL
+		OR ephemeral_backup_key IS NOT NULL OR media_root_backup_key IS NOT NULL OR auth_credential_salt IS NOT NULL`).Scan(&secrets))
+	if secrets != 0 {
+		t.Error("the device keeps a secret")
+	}
+	for _, table := range []string{"sessions", "pre_keys", "kyber_pre_keys", "sender_keys", "outbound_sender_key_info", "event_buffer"} {
+		var n int
+		check(t, s.db.QueryRow(ctx, "SELECT COUNT(*) FROM signalmeow_"+table).Scan(&n))
+		if n != 0 {
+			t.Errorf("%d rows left in %s", n, table)
+		}
+	}
+	if inFiles(t, s, words) || inFiles(t, s, "secretpool") {
+		t.Error("a secret is still in the files")
+	}
+	// Who it was, and people's names, stay.
+	acc, err := s.Account(ctx)
+	check(t, err)
+	if acc == nil || acc.ACI != me || acc.Usable || acc.Phone == "" {
+		t.Errorf("%+v", acc)
+	}
+	if name, err := s.NameOf(ctx, ann); err != nil || name != "Ann" {
+		t.Errorf("%q %v", name, err)
+	}
+}
+
+func TestALongTextThatComesAfterAnEdit(t *testing.T) {
+	s, ctx := newStore(t), t.Context()
+	long := func() []Attachment { return []Attachment{{LongText: true, CDNKey: "k"}} }
+	add(t, s, &NewMessage{SentAt: 1000, Text: "old beginning", Attachments: long()})
+	due, err := s.PendingMedia(ctx, 1)
+	check(t, err)
+	check(t, s.EditMessage(ctx, ann, 1000, 2000, "new beginning", long()))
+	now, err := s.PendingMedia(ctx, 1)
+	check(t, err)
+	if now[0].ID == due[0].ID {
+		t.Fatal("the new file has the old one's number")
+	}
+	check(t, s.SetLongText(ctx, due[0].ID, "old, whole"))
+	if got := texts(list(t, s, ListOptions{}).Messages); got != "new beginning" {
+		t.Errorf("the edit was undone: %s", got)
+	}
+	check(t, s.SetLongText(ctx, now[0].ID, "new, whole"))
+	check(t, s.SetLongText(ctx, now[0].ID, "twice"))
+	if got := texts(list(t, s, ListOptions{}).Messages); got != "new, whole" {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestChangesWaitForTheHistory(t *testing.T) {
+	s, ctx := newStore(t), t.Context()
+	at := time.Now().Add(-time.Hour).UnixMilli()
+	changes := func() []*Change {
+		return []*Change{
+			{Kind: ChangeDelete, Author: ann, At: at},
+			{Kind: ChangeEdit, Author: ann, At: at + 1, EditedAt: at + 100, Text: "edited"},
+			{Kind: ChangeEdit, Author: ann, At: at + 100, EditedAt: at + 200, Text: "edited twice"},
+			{Kind: ChangeReact, Chat: ann, Author: ann, At: at + 1, Reaction: Reaction{Sender: bob, Emoji: "+", SentAt: at + 5}},
+			{Kind: ChangeForget, Author: ann, At: at + 2},
+			{Kind: ChangeForgetChat, Chat: PNIPrefix + pni, At: at + 3},
+			// None of these is for these messages.
+			{Kind: ChangeReact, Chat: bob, Author: ann, At: at + 1, Reaction: Reaction{Sender: bob, Emoji: "!", SentAt: at + 9}},
+			{Kind: ChangeDelete, Author: bob, At: at + 1},
+		}
+	}
+	held := func() (n int) {
+		t.Helper()
+		check(t, s.db.QueryRow(ctx, "SELECT COUNT(*) FROM held_changes").Scan(&n))
+		return n
+	}
+	history := func(ctx context.Context) {
+		put := func(m *NewMessage) {
+			t.Helper()
+			_, err := s.AddMessage(ctx, m)
+			check(t, err)
+		}
+		for i, m := range []*NewMessage{{Text: "deleted"}, {Text: "first"}, {Text: "forgotten"}} {
+			m.SentAt, m.ChatID, m.Sender = at+int64(i), ann, ann
+			put(m)
+		}
+		put(&NewMessage{SentAt: at + 3, Text: "by number", ChatID: PNIPrefix + pni, Sender: me, FromMe: true})
+	}
+
+	for _, c := range changes() {
+		check(t, s.Apply(ctx, c))
+	}
+	if held() != 0 {
+		t.Error("kept a change though no history is to come")
+	}
+	check(t, s.SetMeta(ctx, MetaHistory, HistoryPending))
+	for _, c := range changes() {
+		// Not the chat: it would take the rest with it.
+		if c.Kind != ChangeForgetChat {
+			check(t, s.Apply(ctx, c))
+		}
+	}
+	check(t, s.Txn(ctx, func(ctx context.Context) error {
+		history(ctx)
+		return s.ApplyHeld(ctx)
+	}))
+	msgs := list(t, s, ListOptions{Asc: true}).Messages
+	if texts(msgs) != "edited twice,by number" || len(msgs[0].Reactions) != 1 || msgs[0].Reactions[0].Emoji != "+" {
+		t.Errorf("%s %+v", texts(msgs), msgs[0].Reactions)
+	}
+	if held() != 0 {
+		t.Error("changes stay after they were made")
+	}
+
+	// A chat deleted by a number whose account comes with the history.
+	check(t, s.Apply(ctx, &Change{Kind: ChangeForgetChat, Chat: PNIPrefix + pni, At: at + 3}))
+	check(t, s.ApplyHeld(ctx))
+	if got := texts(list(t, s, ListOptions{}).Messages); got != "" {
+		t.Errorf("left %s", got)
+	}
+
+	// The words of an edit go with their message's timer, history or not.
+	check(t, s.Apply(ctx, &Change{Kind: ChangeEdit, Author: ann, At: at, EditedAt: at + 1, Text: "timedsecret", ExpiresIn: 60}))
+	check(t, s.Apply(ctx, &Change{Kind: ChangeEdit, Author: ann, At: time.Now().UnixMilli(), EditedAt: at + 1, Text: "later", ExpiresIn: 60}))
+	_, err := s.Sweep(ctx)
+	check(t, err)
+	if held() != 1 || inFiles(t, s, "timedsecret") {
+		t.Errorf("%d held", held())
+	}
+	check(t, s.ForgetDisappearing(ctx))
+	if held() != 0 {
+		t.Error("changes stay in a store no history comes to")
 	}
 }
 
