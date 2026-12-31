@@ -1,0 +1,5 @@
+/.lib/
+/dist/
+/pill-signal
+*.db
+*.db-*
