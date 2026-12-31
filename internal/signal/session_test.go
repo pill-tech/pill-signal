@@ -3,6 +3,7 @@ package signal
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -226,6 +227,70 @@ func TestAReactionFromAnotherChat(t *testing.T) {
 	check(t, err)
 	if r := page.Messages[0].Reactions; len(r) != 1 || r[0].Emoji != "+" {
 		t.Errorf("%+v", r)
+	}
+}
+
+// TestAnAdminDeleteAsTheHistoryComes: whichever of the two is first, the
+// message is gone. The history comes in one transaction, as import does it.
+func TestAnAdminDeleteAsTheHistoryComes(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	ctx, admin, author := t.Context(), uuid.New(), uuid.New()
+	group := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	check(t, s.Store.PutGroup(ctx, &store.Group{ID: group, Members: []store.GroupMember{
+		{ACI: admin.String(), Admin: true}, {ACI: author.String()},
+	}}))
+	remove := func(at int64) {
+		if !s.handle(&events.ChatEvent{
+			Info: events.MessageInfo{Sender: admin, ChatID: group, ServerTimestamp: uint64(at)},
+			Event: &signalpb.DataMessage{
+				Timestamp: proto.Uint64(uint64(at) + 1), GroupV2: &signalpb.GroupContextV2{},
+				AdminDelete: &signalpb.DataMessage_AdminDelete{TargetAuthorAciBinary: author[:], TargetSentTimestamp: proto.Uint64(uint64(at))},
+			},
+		}) {
+			t.Error(s.Err())
+		}
+	}
+	arrive := func(at int64) {
+		check(t, s.Store.Txn(ctx, func(ctx context.Context) error {
+			if _, err := s.Store.AddMessage(ctx, &store.NewMessage{
+				ChatID: group, Group: true, Sender: author.String(), SentAt: at, ReceivedAt: at, Text: "deleted by an admin",
+			}); err != nil {
+				return err
+			}
+			if err := s.Store.ApplyHeld(ctx); err != nil {
+				return err
+			}
+			return s.Store.SetMeta(ctx, store.MetaHistory, store.HistoryDone)
+		}))
+	}
+	start := time.Now().Add(-time.Hour).UnixMilli()
+
+	check(t, s.Store.SetMeta(ctx, store.MetaHistory, store.HistoryPending))
+	remove(start)
+	if n := count(t, s.Store, "SELECT COUNT(*) FROM held_changes"); n != 1 {
+		t.Fatalf("%d changes are kept for the history", n)
+	}
+	arrive(start)
+	if got := words(t, s.Store); got != "" {
+		t.Fatalf("the history undid the deletion: %q", got)
+	}
+
+	for i := range int64(300) {
+		at := start + 10*(i+1)
+		check(t, s.Store.SetMeta(ctx, store.MetaHistory, store.HistoryPending))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// Spread over the time a commit takes.
+			time.Sleep(time.Duration(i%60) * 20 * time.Microsecond)
+			remove(at)
+		}()
+		arrive(at)
+		<-done
+		if got := words(t, s.Store); got != "" {
+			t.Fatalf("round %d lost the deletion: %q", i, got)
+		}
 	}
 }
 

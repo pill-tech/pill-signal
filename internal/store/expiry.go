@@ -22,12 +22,19 @@ func (s *Store) Sweep(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Noted at once: a later step that fails must not leave it in the log.
+	if n > 0 {
+		s.Unsettle()
+	}
 	if res, err = s.db.Exec(ctx, "DELETE FROM held_changes WHERE expires_at IS NOT NULL AND expires_at<=$1", s.nowMS()); err != nil {
 		return n, err
 	}
 	held, err := res.RowsAffected()
 	if err != nil {
 		return n, err
+	}
+	if held > 0 {
+		s.Unsettle()
 	}
 	if err = s.pruneOutbox(ctx); err != nil {
 		return n, err
@@ -43,6 +50,7 @@ func (s *Store) ForgetDisappearing(ctx context.Context) error {
 	if _, err := s.db.Exec(ctx, "DELETE FROM messages WHERE expires_at IS NOT NULL"); err != nil {
 		return err
 	}
+	s.Unsettle()
 	if err := s.DropHeld(ctx); err != nil {
 		return err
 	}
@@ -62,6 +70,7 @@ func (s *Store) Wipe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.Unsettle()
 	return s.settle(ctx, true)
 }
 
@@ -74,7 +83,8 @@ func (s *Store) ForgetOtherDevices(ctx context.Context, keep string) error {
 // ForgetKeys removes everything secret of the linked account and its device,
 // and the plain text of messages signalmeow had decrypted and not handed on.
 // The device's row stays, without its secrets: who was linked can still be
-// told, and signalmeow's contacts hang on it.
+// told, and signalmeow's contacts hang on it. They stay too, without the keys
+// to their profiles.
 func (s *Store) ForgetKeys(ctx context.Context) error {
 	err := s.Txn(ctx, func(ctx context.Context) error {
 		if _, err := s.db.Exec(ctx, `
@@ -84,9 +94,12 @@ func (s *Store) ForgetKeys(ctx context.Context) error {
 		`); err != nil {
 			return err
 		}
+		if _, err := s.db.Exec(ctx, "UPDATE signalmeow_recipients SET profile_key=NULL"); err != nil {
+			return err
+		}
 		for _, table := range []string{
 			"signalmeow_sessions", "signalmeow_pre_keys", "signalmeow_kyber_pre_keys", "signalmeow_sender_keys",
-			"signalmeow_outbound_sender_key_info", "signalmeow_event_buffer",
+			"signalmeow_outbound_sender_key_info", "signalmeow_groups", "signalmeow_event_buffer",
 		} {
 			if _, err := s.db.Exec(ctx, "DELETE FROM "+table); err != nil {
 				return err
@@ -108,11 +121,11 @@ func (s *Store) Unsettle() { s.unsettled.Store(true) }
 // settle unlinks files nothing names and, after a removal, empties the
 // write-ahead log: what was removed would stay readable there otherwise.
 func (s *Store) settle(ctx context.Context, removed bool) error {
-	if err := s.dropOrphans(ctx); err != nil {
-		return err
-	}
 	if removed {
 		s.Unsettle()
+	}
+	if err := s.dropOrphans(ctx); err != nil {
+		return err
 	}
 	// Taken before the log is emptied, so a removal meanwhile is not missed.
 	if !s.unsettled.Swap(false) {

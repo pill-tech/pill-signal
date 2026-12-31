@@ -680,6 +680,20 @@ func TestForgetKeysLeavesNoSecret(t *testing.T) {
 	exec(t, s, "INSERT INTO signalmeow_sender_keys VALUES ($1, $2, 1, 'd', x'01')", me, ann)
 	exec(t, s, "INSERT INTO signalmeow_outbound_sender_key_info VALUES ($1, 'g', 'd', '{}')", me)
 	exec(t, s, "INSERT INTO signalmeow_event_buffer VALUES ($1, x'01', $2, 1, 1)", me, []byte(words))
+	// The keys to the profiles, the account's own among them, and to groups.
+	const profileKey, groupKey = "profilekeyprofilekeyprofilekey32", "groupkeygroupkeygroupkeygroupkey"
+	exec(t, s, "INSERT INTO signalmeow_recipients (account_id, aci_uuid, profile_name) VALUES ($1, $1, 'Me')", me)
+	exec(t, s, "UPDATE signalmeow_recipients SET profile_key=$1", []byte(profileKey))
+	exec(t, s, "INSERT INTO signalmeow_groups (account_id, group_identifier, master_key) VALUES ($1, $2, $3)", me, grp, groupKey)
+	people := func(where string) (n int) {
+		t.Helper()
+		check(t, s.db.QueryRow(ctx, "SELECT COUNT(*) FROM signalmeow_recipients WHERE "+where).Scan(&n))
+		return n
+	}
+	known := people("profile_key IS NOT NULL")
+	if known < 2 {
+		t.Fatalf("%d profile keys to forget", known)
+	}
 
 	check(t, s.ForgetKeys(ctx))
 	check(t, s.ForgetDisappearing(ctx))
@@ -690,17 +704,25 @@ func TestForgetKeysLeavesNoSecret(t *testing.T) {
 	if secrets != 0 {
 		t.Error("the device keeps a secret")
 	}
-	for _, table := range []string{"sessions", "pre_keys", "kyber_pre_keys", "sender_keys", "outbound_sender_key_info", "event_buffer"} {
+	for _, table := range []string{"sessions", "pre_keys", "kyber_pre_keys", "sender_keys", "outbound_sender_key_info", "groups", "event_buffer"} {
 		var n int
 		check(t, s.db.QueryRow(ctx, "SELECT COUNT(*) FROM signalmeow_"+table).Scan(&n))
 		if n != 0 {
 			t.Errorf("%d rows left in %s", n, table)
 		}
 	}
-	if inFiles(t, s, words) || inFiles(t, s, "secretpool") {
-		t.Error("a secret is still in the files")
+	if n := people("profile_key IS NOT NULL"); n != 0 {
+		t.Errorf("%d profile keys left", n)
+	}
+	for _, secret := range []string{words, "secretpool", profileKey, groupKey} {
+		if inFiles(t, s, secret) {
+			t.Errorf("%s is still in the files", secret)
+		}
 	}
 	// Who it was, and people's names, stay.
+	if n := people("true"); n != known {
+		t.Errorf("%d of %d people left", n, known)
+	}
 	acc, err := s.Account(ctx)
 	check(t, err)
 	if acc == nil || acc.ACI != me || acc.Usable || acc.Phone == "" {
@@ -708,6 +730,40 @@ func TestForgetKeysLeavesNoSecret(t *testing.T) {
 	}
 	if name, err := s.NameOf(ctx, ann); err != nil || name != "Ann" {
 		t.Errorf("%q %v", name, err)
+	}
+}
+
+// TestARemovalIsNotedWhenALaterStepFails: the next sweep that works empties
+// the log, though it has nothing to remove itself.
+func TestARemovalIsNotedWhenALaterStepFails(t *testing.T) {
+	const words = "zanzibarsecret"
+	for name, remove := range map[string]func(s *Store, ctx context.Context) error{
+		"swept": func(s *Store, ctx context.Context) error {
+			s.now = func() time.Time { return time.Now().Add(time.Hour) }
+			_, err := s.Sweep(ctx)
+			return err
+		},
+		"signed out": func(s *Store, ctx context.Context) error { return s.ForgetDisappearing(ctx) },
+		"wiped":      func(s *Store, ctx context.Context) error { return s.Wipe(ctx) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := newStore(t), t.Context()
+			add(t, s, &NewMessage{SentAt: time.Now().UnixMilli(), Text: words, ExpiresIn: 60})
+			check(t, s.settle(ctx, true))
+			// A file that cannot be unlinked.
+			stuck := s.blobPath(strings.Repeat("a", 64))
+			check(t, os.MkdirAll(filepath.Join(stuck, "in it"), 0o700))
+			exec(t, s, "INSERT INTO orphans (blob) VALUES ($1)", filepath.Base(stuck))
+			if err := remove(s, ctx); err == nil {
+				t.Fatal("nothing failed")
+			}
+			check(t, os.RemoveAll(stuck))
+			_, err := s.Sweep(ctx)
+			check(t, err)
+			if inFiles(t, s, words) {
+				t.Error("it is still in the files")
+			}
+		})
 	}
 }
 

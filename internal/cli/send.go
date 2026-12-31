@@ -121,7 +121,7 @@ func (a *app) send(r *signal.Request) error {
 	return a.print(sent, func(line func(string, ...any)) {
 		line("sent %d to %s", sent.Timestamp, sent.ChatID)
 		for _, who := range sent.Failed {
-			line("not delivered to %s", who)
+			line("not confirmed for %s", who)
 		}
 	})
 }

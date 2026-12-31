@@ -171,11 +171,16 @@ func (s *Session) adminDelete(ctx context.Context, d *signalpb.DataMessage_Admin
 		return nil
 	}
 	author, at := uuid.UUID(d.GetTargetAuthorAciBinary()).String(), millis(d.GetTargetSentTimestamp())
+	// Asked before the message is looked for: a history that comes in between
+	// is then found, or taken for one still to come, and never missed.
+	pending, err := s.Store.HistoryPending(ctx)
+	if err != nil {
+		return err
+	}
 	ref, err := s.Store.Find(ctx, author, at)
 	if errors.Is(err, store.ErrNotFound) {
-		// It may be in the history still to come.
-		if pending, err := s.Store.HistoryPending(ctx); err != nil || !pending {
-			return err
+		if !pending {
+			return nil
 		}
 	} else if err != nil {
 		return err
@@ -187,7 +192,10 @@ func (s *Session) adminDelete(ctx context.Context, d *signalpb.DataMessage_Admin
 		return err
 	}
 	if g == nil || g.Revision < revision || !g.Admin(sender) {
-		if g, err = s.fetchGroup(ctx, chatID, revision); err != nil {
+		// Everything else that comes in waits for this.
+		fetchCtx, cancel := context.WithTimeout(ctx, fetchWait)
+		defer cancel()
+		if g, err = s.fetchGroup(fetchCtx, chatID, revision); err != nil {
 			s.log.Warn().Err(err).Msg("Ignored an admin's deletion: the group could not be read")
 			return nil
 		}
