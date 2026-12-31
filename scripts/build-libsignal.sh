@@ -15,7 +15,14 @@ out="${1:-$here/../.lib}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
-src="${LIBSIGNAL_SRC:-$(mktemp -d)/libsignal}"
+if [ -n "${LIBSIGNAL_SRC:-}" ]; then
+  src="$LIBSIGNAL_SRC"
+else
+  # Several gigabytes by the end.
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  src="$tmp/libsignal"
+fi
 if [ ! -d "$src/.git" ]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$LIBSIGNAL_TAG" "$LIBSIGNAL_REPO" "$src"
 fi

@@ -26,9 +26,13 @@ keys and your messages in the clear, as Signal Desktop's folder does for anyone 
 can read your files. Use disk encryption, and treat the folder like a password.
 
 Removed messages are overwritten in the database and its search index
-(`secure_delete`), and the write-ahead log is emptied after each removal. This
-cannot reach copies made by backups or snapshots of the file system, or old blocks
+(`secure_delete`). The write-ahead log is emptied within 30 seconds while `sync`
+runs, later if another program is reading the store just then, and otherwise when
+the store is next used. This cannot reach copies made by backups or snapshots of the file system, or old blocks
 an SSD keeps.
+
+When Signal unlinks the device, its keys, everything secret of the account and all
+messages with a timer are removed at once.
 
 Logs go to stderr and never include message text.
 

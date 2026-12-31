@@ -25,7 +25,9 @@ code and scan it on your phone: Signal > Settings > Linked devices > Link a new
 device. A new address is printed every 45 seconds until one is scanned.
 
 If you choose *Transfer message history* on the phone, your messages come over,
-with files from the last 45 days. Steps are printed to stderr:
+with files from the last 45 days. If that fails, `sync --follow` keeps trying;
+`auth status` says in `history_synced` whether they are in. Steps are printed to
+stderr:
 
 ```
 PILL_SIGNAL_PHASE=waiting_scan
@@ -58,7 +60,8 @@ pill-signal auth logout
 ```
 
 A chat or person can be given as an ACI (Signal's account id), a phone number,
-an `@username` or a group id. A message's `timestamp` is what replies, edits,
+an `@username` or a group id. To send to a phone number, start it with `+` and the
+country code. A message's `timestamp` is what replies, edits,
 reactions and deletions name it by.
 
 `--store <dir>` picks the account's folder, so each account has its own.
@@ -98,7 +101,7 @@ and `media download`, which then replaces no file.
 | 7 | `REFUSED` | Signal or this tool does not allow it |
 | 10 | `RATE_LIMITED` | Signal is limiting the account |
 | 11 | `NETWORK` | Signal could not be reached |
-| 12 | `TIMEOUT` | Not done in time, and not sent |
+| 12 | `TIMEOUT` | Not done in time. A message was not sent and will not be |
 | 13 | `OUTCOME_UNKNOWN` | Signal did not confirm: check the chat before sending again |
 | 40 | `SESSION_REVOKED` | Signal unlinked this device: link it again, retrying does not help |
 | 41 | `DEVICE_LIMIT_REACHED` | The account already has 5 linked devices |

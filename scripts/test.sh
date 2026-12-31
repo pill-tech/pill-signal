@@ -12,9 +12,17 @@ go vet ./...
 #                   goroutine may not have read yet
 #   signalmeow/web  connectLoop clears a channel variable on its way out
 # Everything of this module is watched, and so are the channels and locks it
-# shares with them. Try without these whenever the pins move.
+# shares with them. What this cannot see is a race between this module and one
+# of these three over a plain field, as a race is only seen when both sides are
+# watched: so do not read fields of signalmeow.Client.Store here that
+# signalmeow writes while connected. Try without these whenever the pins move.
 upstream=()
 for pkg in go.mau.fi/util/exsync go.mau.fi/mautrix-signal/pkg/signalmeow go.mau.fi/mautrix-signal/pkg/signalmeow/web; do
   upstream+=("-gcflags=$pkg=-race=false")
 done
+# A package that is not watched is compiled to allocate small objects by a
+# shortcut that does not tell the race detector (cmd/compile's ssagen,
+# sizeSpecializedMallocEnabled). It would then see races between an object and
+# whatever had its address before, now and again. So: no shortcut in tests.
+export GOEXPERIMENT="${GOEXPERIMENT:+$GOEXPERIMENT,}nosizespecializedmalloc"
 go test -race "${upstream[@]}" -timeout 10m "$@" ./...
