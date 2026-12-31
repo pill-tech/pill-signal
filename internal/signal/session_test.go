@@ -61,35 +61,42 @@ func timed(text string) *store.NewMessage {
 
 func TestCloseWaitsForWhoeverWrites(t *testing.T) {
 	srv := signaltest.New(t)
-	s := linked(t, srv, srv.NewAccount("+15550100", ""))
-	worker, handler := make(chan struct{}), make(chan struct{})
-	s.run(t.Context(), func(context.Context) { <-worker })
-	if !s.storing.enter() {
-		t.Fatal("the door is shut")
-	}
-	go func() {
-		<-handler
-		s.storing.leave()
-	}()
-	closed := make(chan bool, 1)
-	go func() { closed <- s.Close(20 * time.Second) }()
-	open := func(when string) {
-		t.Helper()
+	for name, begin := range map[string]func(s *Session, busy <-chan struct{}){
+		"a worker": func(s *Session, busy <-chan struct{}) {
+			s.run(t.Context(), func(context.Context) { <-busy })
+		},
+		"a handler": func(s *Session, busy <-chan struct{}) {
+			if !s.storing.enter() {
+				t.Fatal("the door is shut")
+			}
+			go func() {
+				<-busy
+				s.storing.leave()
+			}()
+		},
+	} {
+		s := linked(t, srv, srv.NewAccount("+15550100", ""))
+		busy, closed := make(chan struct{}), make(chan bool, 1)
+		begin(s, busy)
+		go func() { closed <- s.Close(20 * time.Second) }()
 		select {
 		case <-closed:
-			t.Fatalf("closed %s", when)
-		case <-time.After(200 * time.Millisecond):
+			t.Errorf("closed with %s busy", name)
+			close(busy)
+			continue
+		case <-time.After(300 * time.Millisecond):
+		}
+		close(busy)
+		if !<-closed {
+			t.Errorf("says %s was left", name)
 		}
 	}
-	open("with a worker and a handler busy")
-	close(worker)
-	open("with a handler busy")
-	close(handler)
-	if !<-closed {
-		t.Error("says something was left")
-	}
+}
 
-	// From here on nothing is taken, and so nothing acknowledged.
+func TestNothingIsTakenAfterClose(t *testing.T) {
+	srv := signaltest.New(t)
+	s := linked(t, srv, srv.NewAccount("+15550100", ""))
+	s.Close(5 * time.Second)
 	ann := uuid.New()
 	if s.handle(&events.ChatEvent{
 		Info:  events.MessageInfo{Sender: ann, ChatID: ann.String()},
@@ -278,6 +285,8 @@ func TestChangesBeforeTheHistoryIsIn(t *testing.T) {
 		}}}},
 	}}})
 	eventually(t, "the changes are kept", func() bool { return count(t, s.Store, "SELECT COUNT(*) FROM held_changes") == 3 })
+	// Tried again by itself, and not only by the next start.
+	eventually(t, "the spoiled history is fetched twice", func() bool { return srv.Requests("GET cdn") >= 2 })
 	if got := words(t, s.Store); got != "" {
 		t.Fatalf("the spoiled history gave %q", got)
 	}
@@ -335,5 +344,20 @@ func TestASendCalledOffIsNotSent(t *testing.T) {
 	}
 	if f = (&flight{}); !f.begin() || f.callOff() || !f.begun() {
 		t.Error("one begun was called off")
+	}
+}
+
+// TestCloseSettlesWhetherTheDeviceWasDropped: signalmeow clears the
+// credentials and closes the connection before it says why.
+func TestCloseSettlesWhetherTheDeviceWasDropped(t *testing.T) {
+	srv := signaltest.New(t)
+	for range 5 {
+		s := linked(t, srv, srv.NewAccount("+15550100", ""))
+		check(t, s.Start(t.Context(), 20*time.Second))
+		check(t, s.Client.Store.ClearPassword(t.Context()))
+		s.Close(20 * time.Second)
+		if !s.Revoked() {
+			t.Fatalf("not said to be dropped: %v", s.Err())
+		}
 	}
 }

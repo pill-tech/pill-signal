@@ -55,7 +55,7 @@ type Session struct {
 	sendMu sync.Mutex
 	lastTS int64
 
-	// work is what Sync started; storing is whoever writes to the store on
+	// work is the watch on the connection and what Sync started; storing is whoever writes to the store on
 	// their own time. Close waits for both.
 	work      sync.WaitGroup
 	storing   door
@@ -151,7 +151,9 @@ func (s *Session) Start(ctx context.Context, wait time.Duration) error {
 	if err != nil {
 		return fault.New(fault.Network, "failed to connect to Signal: %v", err)
 	}
-	go s.watch(statuses)
+	// Waited for by Close: only once the watch is over is it settled whether
+	// the device was dropped.
+	s.work.Go(func() { s.watch(statuses) })
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {

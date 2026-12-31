@@ -230,14 +230,18 @@ func TestInStore(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "STORE")); err == nil {
 		in = append(in, filepath.Join(root, "STORE", "Signal.DB"), filepath.Join(root, "STORE", "new"))
 	}
-	for _, path := range in {
-		if !a.inStore(path) {
-			t.Errorf("%s is in the store", path)
+	out := []string{filepath.Join(other, "fine.txt"), filepath.Join(other, "new"), filepath.Join(root, "storekeeper"), filepath.Join(root, "missing", "store", "x"), "/"}
+	// The store itself may be named by a link.
+	for _, a := range []*app{a, {dir: filepath.Join(root, "alias")}} {
+		for _, path := range in {
+			if !a.inStore(path) {
+				t.Errorf("%s is in %s", path, a.dir)
+			}
 		}
-	}
-	for _, path := range []string{filepath.Join(other, "fine.txt"), filepath.Join(other, "new"), filepath.Join(root, "storekeeper"), filepath.Join(root, "missing", "store", "x"), "/"} {
-		if a.inStore(path) {
-			t.Errorf("%s is not in the store", path)
+		for _, path := range out {
+			if a.inStore(path) {
+				t.Errorf("%s is not in %s", path, a.dir)
+			}
 		}
 	}
 }
