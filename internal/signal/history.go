@@ -26,7 +26,8 @@ import (
 // A transfer cut short is begun again by the next call: the key that opens
 // the archive is kept until all of it is stored.
 func (s *Session) TransferHistory(ctx context.Context, progress func(messages int)) error {
-	if s.Client.Store.EphemeralBackupKey == nil {
+	key := s.Client.Store.EphemeralBackupKey
+	if key == nil {
 		return nil
 	}
 	ctx = s.log.WithContext(ctx)
@@ -50,6 +51,9 @@ func (s *Session) TransferHistory(ctx context.Context, progress func(messages in
 	s.Client.Store.BackupStore = newImporter(s, inner, progress)
 	defer func() { s.Client.Store.BackupStore = inner }()
 	if err = s.Client.FetchAndProcessTransfer(ctx, meta); err != nil {
+		// signalmeow drops the key before it commits. The store still has it
+		// if that failed, and the next call needs it.
+		s.Client.Store.EphemeralBackupKey = key
 		return fmt.Errorf("failed to bring the phone's history over: %w", err)
 	}
 	// Messages deleted since the phone packed them were in it.
@@ -60,13 +64,19 @@ func (s *Session) TransferHistory(ctx context.Context, progress func(messages in
 
 // closeHistory settles that no history comes.
 func (s *Session) closeHistory(ctx context.Context, state string) error {
+	key := s.Client.Store.EphemeralBackupKey
 	s.Client.Store.EphemeralBackupKey = nil
-	return s.Store.Txn(ctx, func(ctx context.Context) error {
+	err := s.Store.Txn(ctx, func(ctx context.Context) error {
 		return errors.Join(
 			s.Store.SetMeta(ctx, store.MetaHistory, state), s.Store.DropHeld(ctx),
 			s.Client.Store.DeviceStore.PutDevice(ctx, &s.Client.Store.DeviceData),
 		)
 	})
+	if err != nil {
+		// Nothing is settled: the store still has the key.
+		s.Client.Store.EphemeralBackupKey = key
+	}
+	return err
 }
 
 // historyRetry is the first wait before a transfer that failed is tried

@@ -369,6 +369,52 @@ func TestChangesBeforeTheHistoryIsIn(t *testing.T) {
 	check(t, <-done)
 }
 
+// TestAHistoryThatCannotBeCommitted: all of it went well but the commit, by
+// when signalmeow has dropped the key in memory. The same session tries again.
+func TestAHistoryThatCannotBeCommitted(t *testing.T) {
+	for state, offer := range map[string]signaltest.Offer{
+		store.HistoryDone:     {History: history(uuid.New(), item(uint64(time.Now().UnixMilli()), "hello"))},
+		store.HistoryDeclined: {HistoryError: "CONTINUE_WITHOUT_UPLOAD"},
+	} {
+		t.Run(state, func(t *testing.T) {
+			srv := signaltest.New(t)
+			offer.Account = srv.NewAccount("+15550100", "")
+			s, ctx := linkedWith(t, srv, offer), t.Context()
+			check(t, s.Start(ctx, 20*time.Second))
+			defer s.Close(20 * time.Second)
+			db, err := sql.Open("sqlite3", "file:"+filepath.Join(s.Store.Dir(), "signal.db")+"?_busy_timeout=5000")
+			check(t, err)
+			defer func() { _ = db.Close() }()
+			// A row that names no other is only refused by the commit.
+			_, err = db.Exec(`CREATE TABLE refused (key TEXT REFERENCES meta (key) DEFERRABLE INITIALLY DEFERRED);
+				CREATE TRIGGER refuse AFTER UPDATE ON meta WHEN new.value='` + state + `' BEGIN INSERT INTO refused VALUES ('none'); END`)
+			check(t, err)
+			for range 2 {
+				if err = s.TransferHistory(ctx, func(int) {}); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
+					t.Fatalf("the commit gave %v", err)
+				}
+				acc, err := s.Store.Account(ctx)
+				check(t, err)
+				if acc.History != store.HistoryPending || words(t, s.Store) != "" {
+					t.Fatalf("history is %s", acc.History)
+				}
+			}
+			_, err = db.Exec("DROP TRIGGER refuse")
+			check(t, err)
+			check(t, s.TransferHistory(ctx, func(int) {}))
+			acc, err := s.Store.Account(ctx)
+			check(t, err)
+			if acc.History != state || (words(t, s.Store) == "hello") != (state == store.HistoryDone) {
+				t.Errorf("history is %s, with %q", acc.History, words(t, s.Store))
+			}
+			if s.Client.Store.EphemeralBackupKey != nil ||
+				count(t, s.Store, "SELECT COUNT(*) FROM signalmeow_device WHERE ephemeral_backup_key IS NOT NULL") != 0 {
+				t.Error("the key is kept past its use")
+			}
+		})
+	}
+}
+
 func TestMostCountsFromTheHistorysEnd(t *testing.T) {
 	srv := signaltest.New(t)
 	alice, ann := srv.NewAccount("+15550100", ""), uuid.New()
