@@ -50,25 +50,34 @@ jobs:
           cache: false
       - run: go mod verify
       - run: scripts/check-source.sh
-      - name: Build libsignal_ffi.a from source and test against it
+      # On Linux it is built twice: against musl for the release, and against
+      # glibc for the race detector, which needs that.
+      - name: Build libsignal_ffi.a from source
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
+            docker buildx build --file build/linux.Dockerfile --target libsignal --output type=local,dest=.lib .
             sudo apt-get update -qq
             sudo apt-get install -y -qq cmake protobuf-compiler clang libclang-dev
+            scripts/build-libsignal.sh .lib-glibc
           else
-            brew install --quiet protobuf cmake
+            scripts/macos-tools.sh "$RUNNER_TEMP/tools"
+            export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+            . scripts/env.sh
+            scripts/build-libsignal.sh .lib
           fi
-          . scripts/env.sh
-          scripts/build-libsignal.sh .lib
-          scripts/test.sh
+      - name: go vet, go test -race
+        env:
+          LIBSIGNAL_DIR: ${{ github.workspace }}/${{ runner.os == 'Linux' && '.lib-glibc' || '.lib' }}
+        run: scripts/test.sh
+      - name: go test, linked as the release is
+        if: runner.os == 'Linux'
+        run: docker buildx build --file build/linux.Dockerfile --target test --build-context libsignal=.lib --output type=cacheonly .
       - name: Build and check the archive
         env:
+          LIBSIGNAL_DIR: ${{ github.workspace }}/.lib
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            export LIBSIGNAL_DIR="$PWD/.lib"
-          fi
           scripts/build-release.sh dist
           scripts/check-archives.sh "$VERSION" dist "$TARGET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

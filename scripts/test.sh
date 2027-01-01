@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 . scripts/env.sh
 go vet ./...
 # Three upstream packages are not watched themselves, for races of their own
-# at the pinned versions that every test which connects would report:
+# at the pinned versions that tests which connect report, the first in most
+# runs and the others now and again:
 #   exsync          Event.GetChan's readers store the same true under a read lock
 #   signalmeow      StartReceiveLoops clears a channel variable its other
 #                   goroutine may not have read yet
@@ -15,7 +16,9 @@ go vet ./...
 # shares with them. What this cannot see is a race between this module and one
 # of these three over a plain field, as a race is only seen when both sides are
 # watched: so do not read fields of signalmeow.Client.Store here that
-# signalmeow writes while connected. Try without these whenever the pins move.
+# signalmeow writes while connected. Try without these whenever the pins move,
+# one at a time and with -count=2. Last tried on 2027-01-01, when all three were
+# still reported and upstream's main had no fix for any.
 upstream=()
 for pkg in go.mau.fi/util/exsync go.mau.fi/mautrix-signal/pkg/signalmeow go.mau.fi/mautrix-signal/pkg/signalmeow/web; do
   upstream+=("-gcflags=$pkg=-race=false")

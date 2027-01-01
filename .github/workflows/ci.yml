@@ -68,14 +68,15 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .lib
-          key: libsignal-${{ matrix.triple }}-${{ hashFiles('scripts/libsignal.env', 'scripts/build-libsignal.sh', 'scripts/env.sh', 'build/linux.Dockerfile') }}
+          key: libsignal-${{ matrix.triple }}-${{ hashFiles('scripts/libsignal.env', 'scripts/build-libsignal.sh', 'scripts/env.sh', 'scripts/macos-tools.sh', 'build/linux.Dockerfile') }}
       - name: Build libsignal_ffi.a from source
         if: steps.lib.outputs.cache-hit != 'true'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             docker buildx build --file build/linux.Dockerfile --target libsignal --output type=local,dest=.lib .
           else
-            brew install --quiet protobuf cmake
+            scripts/macos-tools.sh "$RUNNER_TEMP/tools"
+            export PATH="$RUNNER_TEMP/tools/bin:$PATH"
             . scripts/env.sh
             scripts/build-libsignal.sh .lib
           fi
