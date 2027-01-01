@@ -19,6 +19,37 @@ func TestParse(t *testing.T) {
 	}
 }
 
+// TestWhoeverAsksForJSONGetsIt also when the command line is refused, and no
+// one else does.
+func TestWhoeverAsksForJSONGetsIt(t *testing.T) {
+	for line, want := range map[string]bool{
+		"--nope --json": true, "--nope=x --json": true, "-x --json": true, "--json --json": true, "--json=1 --nope": true,
+		"--json --json=false": true, "--limit 5 --json --limit 6": true, "--limit=5 --nope --json": true, "send --json -- x": true,
+		"--nope": false, "--json=false --nope": false, "--json=maybe": false, "--message --json --nope": false,
+		"--nope -- --json": false, "-x -- --json": false, "--message -- --nope": false, "--message -- --json --nope": true, "json -x": false,
+	} {
+		argv := strings.Fields(line)
+		if got := wantsJSON(argv); got != want {
+			t.Errorf("%s: %v", line, got)
+		}
+		if p, err := parse(argv); err == nil && p.is("json") != want {
+			t.Errorf("%s: parse has it as %v", line, p.is("json"))
+		}
+	}
+	b := &box{t: t, dir: filepath.Join(t.TempDir(), "none")}
+	for _, args := range [][]string{
+		{"send", "text", "--nope", "--message", "--json"}, {"chats", "list", "--nope", "--", "--json"}, {"chats", "list", "--", "--json"},
+	} {
+		if out, errs, code := b.run(args...); code != 2 || out != "" || !strings.HasPrefix(errs, "pill-signal: ") {
+			t.Errorf("%v: exit %d, %q, %q", args, code, out, errs)
+		}
+	}
+	b.fails("USAGE", 2, "chats", "list", "--nope")
+	if out, _, code := b.run("chats", "list", "--nope", "--json"); code != 2 || !strings.Contains(out, `"code":"USAGE"`) {
+		t.Errorf("exit %d, %q", code, out)
+	}
+}
+
 func TestReadOnlyFailsSafe(t *testing.T) {
 	for env, want := range map[string]bool{"": false, "0": false, "false": false, "Off": false, " no ": false, "1": true, "TRUE": true, "2": true, "enabled": true} {
 		if got := readOnly(&parsed{set: map[string]string{"read-only": "false"}}, env); got != want {

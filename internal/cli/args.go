@@ -86,6 +86,27 @@ func parse(argv []string) (*parsed, error) {
 	return p, nil
 }
 
+// wantsJSON says whether a command line asks for JSON, also one parse refuses:
+// whoever asked reads the refusal too. It reads flags as parse does, so a
+// --json that is another flag's value or comes after -- asks for nothing.
+func wantsJSON(argv []string) bool {
+	for i := 0; i < len(argv) && argv[i] != "--"; i++ {
+		flag, isFlag := strings.CutPrefix(argv[i], "--")
+		if !isFlag {
+			continue
+		}
+		name, val, has := strings.Cut(flag, "=")
+		if name == "json" {
+			if on, _ := truth(val); on || !has {
+				return true
+			}
+		} else if flags[name] == value && !has {
+			i++
+		}
+	}
+	return false
+}
+
 func truth(v string) (on, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":

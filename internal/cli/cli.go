@@ -96,7 +96,7 @@ func Run(ctx context.Context, version string, argv []string, getenv func(string)
 	if a.cmd != nil && a.cmd.path == "auth" {
 		_, _ = fmt.Fprintf(errs, "PILL_SIGNAL_ERROR=%s\n", f.Code)
 	}
-	if a.is("json") || slices.Contains(argv, "--json") {
+	if wantsJSON(argv) {
 		_ = a.write(map[string]any{"success": false, "data": nil, "error": f.Msg, "code": f.Code})
 	}
 	_, _ = fmt.Fprintf(errs, "pill-signal: %s\n", printable(f.Msg))
