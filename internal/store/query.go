@@ -168,10 +168,14 @@ func (s *Store) List(ctx context.Context, opt ListOptions) (*Page, error) {
 }
 
 // ftsQuery turns what a person typed into an FTS5 query: every word must be
-// there, each matching from its start. Nothing typed is read as FTS5 syntax.
-func ftsQuery(in string) string {
+// there, each matching from its start, or anywhere for the scripts spaced takes
+// apart. Nothing typed is read as FTS5 syntax.
+func (s *Store) ftsQuery(in string) string {
 	var out []string
 	for _, word := range strings.Fields(strings.ReplaceAll(in, "\x00", " ")) {
+		if s.version > 1 {
+			word = spaced(word)
+		}
 		out = append(out, `"`+strings.ReplaceAll(word, `"`, `""`)+`"*`)
 	}
 	return strings.Join(out, " ")
@@ -179,7 +183,7 @@ func ftsQuery(in string) string {
 
 // Search finds messages by their words, newest first.
 func (s *Store) Search(ctx context.Context, query string, chat *Chat, limit int) ([]*Message, error) {
-	match := ftsQuery(query)
+	match := s.ftsQuery(query)
 	if match == "" {
 		return nil, errors.New("nothing to search for")
 	}

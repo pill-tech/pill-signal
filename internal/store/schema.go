@@ -3,11 +3,19 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 // schemaVersion is kept in PRAGMA user_version; signalmeow keeps its own in
 // its signalmeow_version table.
-const schemaVersion = 1
+//
+// 2: the search index takes the characters of unspaced scripts one by one.
+const schemaVersion = 2
+
+// oldestRead is the oldest version reads and the outbox work with as it is,
+// so that a new pill-signal can be used before its first sync, or beside an
+// old one's.
+const oldestRead = 1
 
 // Times are Unix milliseconds in UTC. A message is known by who sent it and
 // when they say they did (sent_at), as Signal itself names messages. That
@@ -153,23 +161,38 @@ var schema = []string{
 		request  TEXT NOT NULL,
 		result   TEXT NOT NULL DEFAULT ''
 	)`,
+}
 
+// searchSchema is the search index over the texts of messages.
+var searchSchema = []string{
+	`CREATE VIEW messages_search AS SELECT rowid, search_text(text) AS text FROM messages`,
 	`CREATE VIRTUAL TABLE messages_fts USING fts5 (
-		text, content='messages', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+		text, content='messages_search', content_rowid='rowid',
+		tokenize='unicode61 remove_diacritics 2 tokenchars ''` + markChars() + `'''
 	)`,
 	// A removed text leaves the index's own pages too, not only its results.
 	`INSERT INTO messages_fts (messages_fts, rank) VALUES ('secure-delete', 1)`,
 	`CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
-		INSERT INTO messages_fts (rowid, text) VALUES (new.rowid, new.text);
+		INSERT INTO messages_fts (rowid, text) VALUES (new.rowid, search_text(new.text));
 	END`,
 	`CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
-		INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+		INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.rowid, search_text(old.text));
 	END`,
 	`CREATE TRIGGER messages_fts_update AFTER UPDATE OF text ON messages BEGIN
-		INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
-		INSERT INTO messages_fts (rowid, text) VALUES (new.rowid, new.text);
+		INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.rowid, search_text(old.text));
+		INSERT INTO messages_fts (rowid, text) VALUES (new.rowid, search_text(new.text));
 	END`,
 }
+
+// fromVersion1 makes the search index anew from the messages.
+var fromVersion1 = slices.Concat([]string{
+	`DROP TRIGGER messages_fts_insert`,
+	`DROP TRIGGER messages_fts_delete`,
+	`DROP TRIGGER messages_fts_update`,
+	`DROP TABLE messages_fts`,
+}, searchSchema, []string{
+	`INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')`,
+})
 
 func (s *Store) migrate(ctx context.Context) error {
 	if err := s.Devices.Upgrade(ctx); err != nil {
@@ -180,15 +203,20 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := s.db.QueryRow(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		switch {
-		case version == schemaVersion:
+		var steps []string
+		switch version {
+		case schemaVersion:
 			return nil
-		case version > schemaVersion:
+		case 0:
+			steps = slices.Concat(schema, searchSchema)
+		case 1:
+			steps = fromVersion1
+		default:
 			return fmt.Errorf("signal.db is version %d, newer than this pill-signal's %d", version, schemaVersion)
 		}
-		for _, stmt := range schema {
+		for _, stmt := range steps {
 			if _, err := s.db.Exec(ctx, stmt); err != nil {
-				return fmt.Errorf("failed to create the store: %w", err)
+				return fmt.Errorf("failed to bring the store to version %d: %w", schemaVersion, err)
 			}
 		}
 		_, err := s.db.Exec(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))

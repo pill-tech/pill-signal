@@ -44,6 +44,9 @@ var (
 type Store struct {
 	dir string
 	db  *dbutil.Database
+	// version is the schema's: schemaVersion, or older in a store opened
+	// without the lock.
+	version int
 	// Devices is signalmeow's container: keys, sessions, recipients.
 	Devices *store.Container
 	// mediaMu keeps a blob's rename into place and its row together against
@@ -160,15 +163,16 @@ func openExisting(ctx context.Context, dir string, params map[string]string) (*S
 	} else if version == 0 {
 		_ = s.Close()
 		return nil, ErrNoStore
-	} else if version != schemaVersion {
+	} else if version < oldestRead || version > schemaVersion {
 		_ = s.Close()
 		return nil, ErrStoreVersion
 	}
+	s.version = version
 	return s, nil
 }
 
 func open(dir string, params map[string]string) (*Store, error) {
-	raw, err := sql.Open("sqlite3", dsn(filepath.Join(dir, dbFile), params))
+	raw, err := sql.Open(driver, dsn(filepath.Join(dir, dbFile), params))
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +183,7 @@ func open(dir string, params map[string]string) (*Store, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	return &Store{dir: dir, db: db, Devices: store.NewStore(db, dbutil.NoopLogger), now: time.Now}, nil
+	return &Store{dir: dir, db: db, version: schemaVersion, Devices: store.NewStore(db, dbutil.NoopLogger), now: time.Now}, nil
 }
 
 // Close closes the database.

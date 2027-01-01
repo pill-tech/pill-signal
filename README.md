@@ -59,6 +59,10 @@ pill-signal auth status
 pill-signal auth logout
 ```
 
+`messages search` finds messages that have every word given, each from its start.
+In scripts written without spaces, such as Chinese, Japanese and Thai, and in
+Korean, it finds any part of a text.
+
 A chat or person can be given as an ACI (Signal's account id), a phone number,
 an `@username` or a group id. To send to a phone number, start it with `+` and the
 country code. A message's `timestamp` is what replies, edits,
